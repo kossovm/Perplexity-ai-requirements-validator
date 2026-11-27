@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "cases": {
+    "receipt": [],
+    "accounts": [],
+    "commission": [{
+      "id": "fee-units",
+      "description": "В журнале комиссии 20 тиынов вместо 200 при фиксированном тарифе в два тенге.",
+      "anchors": [{"source_id": "К-1", "any": ["2 тенге"]}, {"source_id": "К-3", "any": ["20 тиынов"]}]
+    }],
+    "clearing": [{
+      "id": "clearing-date",
+      "description": "Условия до 18:00 дают понедельник, но пример на 17:30 требует вторника.",
+      "anchors": [{"source_id": "Д-2", "any": ["18:00:00", "этот понедельник"]}, {"source_id": "Д-3", "any": ["17:30:00", "следующий вторник"]}]
+    }],
+    "retry": [{
+      "id": "duplicate-status",
+      "description": "Для одного и того же повторного подтверждения заданы различные статусы HTTP.",
+      "anchors": [{"source_id": "П-2", "any": ["200"]}, {"source_id": "П-4", "any": ["409"]}]
+    }],
+    "outcome": [{
+      "id": "missing-review",
+      "description": "Для явно разрешённого кода REVIEW отсутствует обязательная подпись.",
+      "anchors": [{"source_id": "З-1", "any": ["REVIEW"]}],
+      "mentions": ["REVIEW"]
+    }]
+  }
+}
