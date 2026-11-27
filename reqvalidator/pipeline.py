@@ -12,6 +12,8 @@ from datetime import datetime
 from urllib.parse import urlparse
 
 from reqvalidator import prompts
+from reqvalidator.agents.clarifier import clarify
+from reqvalidator.agents.editor import align_rewrites
 from reqvalidator.config import Settings
 from reqvalidator.criteria import (
     BY_CODE,
@@ -22,7 +24,7 @@ from reqvalidator.criteria import (
 )
 from reqvalidator.document import Document, normalize
 from reqvalidator.lint import run_lint
-from reqvalidator.llm import LLMError, LLMFatalError, LLMSession, LLMTruncatedError
+from reqvalidator.llm import LLMAbortError, LLMError, LLMFatalError, LLMSession, LLMTruncatedError
 from reqvalidator.models import (
     AnalysisResult,
     CallInfo,
@@ -65,6 +67,20 @@ _IND_TO_SET = {
 _TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
 _MD_MARKUP = re.compile(r"\*\*|__|`")
 _COVERAGE_KINDS = {"functional", "api", "data", "integration", "nonfunctional", "ui", "process"}
+# Так LLMSession описывает ответ, который не удалось разобрать даже после просьб его исправить.
+_INVALID_ANSWER = "Модель вернула некорректный ответ"
+_REVIEW_INCOMPLETE = "самопроверка замечаний выполнена не полностью"
+_HTTP_STATUS_LABEL = re.compile(
+    r"^\s*(?:(?:http[\s-]*)?(?:статус|код(?:\s+ответа|\s+состояния)?|status(?:\s+code)?|response)|http)"
+    r"\s*[:№-]?\s*[1-5]\d\d\b"
+    r"|^\s*[1-5]\d\d\.?\s*[-—–:]?\s*(?:ok\b|created|accepted|no content|success|unsuccess|bad request|"
+    r"unauthorized|forbidden|not found|conflict|internal|error)",
+    re.IGNORECASE,
+)
+_HTTP_CODES = frozenset(
+    {"200", "201", "202", "204", "301", "302", "304", "400", "401", "403", "404", "405", "409", "410"}
+    | {"415", "422", "429", "500", "501", "502", "503", "504"}
+)
 
 
 @dataclass
@@ -109,37 +125,100 @@ class Pipeline:
                 "Документ очень большой: часть контекста может не поместиться в окно модели."
             )
 
-        log.info("[1/7] Статические проверки текста")
         lint = run_lint(doc)
+        log.info("[1/9] Линтер: сигналов по тексту: %d -> Агенту-нарезчику и Инспекторам", len(lint))
 
-        log.info("[2/7] Нарезка требований (LLM)")
+        log.info("[2/9] Агент-нарезчик: разбирает документ на требования")
         requirements, excluded = self._segment(doc, numbered)
-        log.info("      выделено требований: %d, исключено фрагментов: %d", len(requirements), len(excluded))
+        log.info(
+            "[2/9] Агент-нарезчик: выделено %d требований (исключено фрагментов: %d) -> Инспектору требований",
+            len(requirements),
+            len(excluded),
+        )
 
-        log.info("[3/7] Проверка каждого требования (LLM, пакетами по %d)", self.opt.batch_size)
+        log.info("[3/9] Инспектор требований: проверяет каждое, пакетами по %d", self.opt.batch_size)
         checklists, findings = self._check_requirements(doc, numbered, requirements, lint)
+        log.info(
+            "[3/9] Инспектор требований: проверено %d из %d, замечаний: %d -> Рецензенту",
+            len(checklists),
+            len(requirements),
+            len(findings),
+        )
 
-        log.info("[4/7] Проверка набора требований целиком (LLM)")
+        log.info("[4/9] Инспектор набора: согласованность, полнота и структура набора целиком")
         assessments, set_findings, coverage, overview = self._check_set(doc, numbered, requirements, lint)
         findings += set_findings
+        log.info("[4/9] Инспектор набора: замечаний: %d -> Рецензенту", len(set_findings))
 
         if self.opt.review and findings:
-            log.info("[5/7] Самопроверка замечаний (LLM)")
+            log.info("[5/9] Рецензент: перепроверяет замечания обоих Инспекторов: %d", len(findings))
             self._review(doc, numbered, requirements, findings)
+            log.info(
+                "[5/9] Рецензент: подтверждено %d, отклонено или объединено %d -> Сводчику",
+                sum(f.status == "confirmed" for f in findings),
+                sum(f.status == "rejected" for f in findings),
+            )
         else:
-            log.info("[5/7] Самопроверка замечаний пропущена")
+            log.info("[5/9] Рецензент: самопроверка замечаний пропущена")
 
-        log.info("[6/7] Сводка и статусы")
         self._assign_ids(findings, requirements)
         checks = self._requirement_statuses(requirements, checklists, findings)
         set_checks = self._set_statuses(assessments, findings)
-        stats = self._stats(requirements, findings, coverage, checks)
+        stats = self._stats(requirements, findings, coverage, checks, checked=set(checklists))
+        log.info(
+            "[6/9] Сводчик: подтверждённых замечаний %d (критичных %d) -> Агенту заключения",
+            stats.findings_total,
+            stats.by_severity.get("critical", 0),
+        )
 
-        log.info("[7/7] Итоговое заключение (LLM)")
+        log.info("[7/9] Агент заключения: оценивает готовность документа")
         verdict = self._verdict(doc, requirements, findings, stats, coverage)
+        log.info("[7/9] Агент заключения: приоритетов исправления: %d -> Уточнителю", len(verdict.priorities))
 
+        result = AnalysisResult(
+            run=self._run_info(doc, version, started_at, t0),
+            requirements=requirements,
+            excluded=excluded,
+            checks=checks,
+            set_checks=set_checks,
+            coverage=coverage,
+            findings=findings,
+            lint=lint,
+            stats=stats,
+            verdict=verdict,
+            set_overview=overview,
+        )
+        _humanize_result(doc, result)
+
+        log.info("[8/9] Агент-уточнитель: готовит вопросы владельцу требований")
+        self._run_agent("Агент-уточнитель", clarify, doc, result)
+        log.info("[8/9] Агент-уточнитель: вопросов: %d -> Редактору и в отчёт", len(result.questions))
+
+        log.info("[9/9] Агент-редактор: согласует предлагаемые формулировки между собой")
+        self._run_agent("Агент-редактор", align_rewrites, doc, result)
+        log.info(
+            "[9/9] Агент-редактор: формулировок: %d -> в отчёт", sum(bool(c.rewrite) for c in result.checks)
+        )
+        _humanize_result(doc, result)
+
+        # Паспорт прогона заполняется в конце, чтобы в него вошли вызовы всех агентов.
+        result.run = self._run_info(doc, version, started_at, t0)
+        return result
+
+    def _run_agent(self, name: str, agent, doc: Document, result: AnalysisResult) -> None:
+        """Дополнительный агент после заключения: его сбой не отменяет уже выполненную проверку."""
+        try:
+            self.warnings.extend(agent(doc, result, self.session))
+        except (LLMError, LLMAbortError) as exc:
+            self.warnings.append(f"{name} не завершил работу: {exc}")
+            log.warning("%s не завершил работу: %s", name, exc)
+        except Exception as exc:  # ошибка агента не должна уничтожить готовый отчёт
+            self.warnings.append(f"{name} не завершил работу из-за внутренней ошибки: {exc!r}")
+            log.warning("%s не завершил работу: %r", name, exc, exc_info=True)
+
+    def _run_info(self, doc: Document, version: AgentVersion, started_at: str, t0: float) -> RunInfo:
         finished_at = datetime.now().astimezone().isoformat(timespec="seconds")
-        run = RunInfo(
+        return RunInfo(
             document_title=doc.title,
             document_path=str(doc.path),
             document_format=doc.format_name,
@@ -183,19 +262,6 @@ class Pipeline:
                 for r in self.session.records
             ],
             warnings=list(dict.fromkeys(self.warnings + self.session.client.switches)),
-        )
-        return AnalysisResult(
-            run=run,
-            requirements=requirements,
-            excluded=excluded,
-            checks=checks,
-            set_checks=set_checks,
-            coverage=coverage,
-            findings=findings,
-            lint=lint,
-            stats=stats,
-            verdict=verdict,
-            set_overview=overview,
         )
 
     # ================================================================== общие помощники
@@ -298,7 +364,7 @@ class Pipeline:
         excluded = self._excluded(doc, excluded_raw)
 
         uncovered = _uncovered_lines(doc, reqs, excluded)
-        # Слабые модели исключают настоящие требования («это метаданные»); такие строки пересматриваются.
+        # Слабые модели иногда исключают настоящие требования; такие строки пересматриваются.
         reconsider = _suspicious_exclusions(doc, excluded)
         todo = len(uncovered) + len(reconsider)
         if todo and todo <= 150 and items:
@@ -324,6 +390,7 @@ class Pipeline:
                 excluded = self._excluded(doc, excluded_raw + list(extra.excluded))
             except LLMError as exc:
                 self.warnings.append(f"Уточнение нарезки не выполнено: {exc}")
+                self.incomplete.append("уточнение нарезки не выполнено")
         excluded = _trim_excluded(doc, excluded, reqs)
         # Всё, что так и не попало в нарезку, явно фиксируем в отчёте.
         for start, end in _ranges(_uncovered_lines(doc, reqs, excluded)):
@@ -358,8 +425,11 @@ class Pipeline:
             if key in seen:
                 continue
             seen.add(key)
-            # Подпись пункта может стоять на 1–3 строки выше (например, «**404**» над блоком ```json).
+            # Подпись пункта может стоять на 1–3 строки выше (например, над блоком с примером).
             span = doc.text_of(max(1, ev.line_start - 3), ev.line_end or ev.line_start)
+            if it.doc_id and _is_http_status_label(it.doc_id, it.kind):
+                # Код ответа — подпись места, а не идентификатор требования.
+                it = it.model_copy(update={"doc_id": None, "locator": it.locator or it.doc_id})
             if it.doc_id and not _literal_doc_id(it.doc_id, ev.quote, doc_norm, span):
                 # Модель придумала идентификатор, которого нет в документе: в отчёт его не переносим.
                 self.warnings.append(f"Идентификатор «{it.doc_id}» не найден в документе и не использован")
@@ -440,9 +510,14 @@ class Pipeline:
                     )
                     continue
                 criterion = _SET_TO_IND.get(f.criterion, f.criterion)
-                primary = self._ground(doc, f.quote, near=f.line or rng[0], fallback=rng)
+                primary = self._ground(doc, f.quote, near=f.line or rng[0])
                 related = [self._ground(doc, e.quote, near=e.line) for e in f.related]
-                related = [e for e in related if e.verified and e.line_start != primary.line_start]
+                related = [e for e in related if e.verified]
+                found = primary.verified or bool(related)
+                if not primary.verified:
+                    # Место показываем по самому требованию; подтверждением цитаты это не является.
+                    primary = self._ground(doc, None, fallback=rng)
+                related = [e for e in related if e.line_start != primary.line_start]
                 extra_ids = [x for x in (norm(r) for r in f.related_req_ids) if x and x != rid]
                 findings.append(
                     Finding(
@@ -455,6 +530,8 @@ class Pipeline:
                         description=f.description.strip(),
                         recommendation=f.recommendation.strip(),
                         evidence=[primary, *related],
+                        status="confirmed" if found else "unverified",
+                        review_note=None if found else "Цитаты не найдены в документе",
                         stage="check",
                     )
                 )
@@ -506,7 +583,9 @@ class Pipeline:
             out.update(self._check_batch(doc, numbered, batch[mid:], catalog, lint, all_reqs))
             return out
         except LLMError as exc:
-            if len(batch) > 1:
+            # Дробить пакет имеет смысл, только если модель ответила, но негодно. При недоступности
+            # модели запросы по одному лишь умножат число неудачных обращений.
+            if len(batch) > 1 and str(exc).startswith(_INVALID_ANSWER):
                 log.warning("Пакет %s не обработан (%s) — проверяю требования по одному", label, exc)
                 out = {}
                 for r in batch:
@@ -519,7 +598,8 @@ class Pipeline:
         out: dict[str, ReqCheckItem] = {}
         for item in resp.results:
             rid = norm(item.req_id)
-            if rid in wanted and rid not in out:
+            # Элемент без чек-листа и без замечаний ничего не говорит о проверке — это не «всё хорошо».
+            if rid in wanted and rid not in out and (item.checklist or item.findings):
                 out[rid] = item
         missing = [r for r in batch if r.id not in out]
         if missing and len(batch) > 1:
@@ -562,6 +642,18 @@ class Pipeline:
         for stage, resp in self._map(run_stage, list(prompts.SET_STAGES)):
             if resp is None:
                 continue
+            stage_codes = set(prompts.SET_STAGE_CODES[stage])
+            assessed = any(
+                _IND_TO_SET.get(a.criterion, a.criterion) in stage_codes
+                and (a.summary.strip() or "status" in a.model_fields_set)
+                for a in resp.assessments
+            )
+            if not assessed and not any(f.criterion for f in resp.findings):
+                self.warnings.append(
+                    f"Проверка набора ({stage}): модель вернула пустой ответ — это не означает, "
+                    "что замечаний нет"
+                )
+                self.incomplete.append(f"пустой ответ прохода проверки набора «{stage}»")
             if resp.overview and not overview:
                 overview = resp.overview.strip()
             for a in resp.assessments:
@@ -577,9 +669,6 @@ class Pipeline:
                 evidence = [self._ground(doc, e.quote, near=e.line) for e in f.evidence]
                 verified = [e for e in evidence if e.verified]
                 req_ids = list(dict.fromkeys(x for x in (norm(r) for r in f.req_ids) if x))
-                if not verified and req_ids:
-                    first = next(r for r in reqs if r.id == req_ids[0])
-                    verified = [first.evidence]
                 findings.append(
                     Finding(
                         scope="set",
@@ -602,6 +691,19 @@ class Pipeline:
                     continue
                 covered = [x for x in (norm(c) for c in row.covered_by) if x and x in acceptance]
                 coverage.append(CoverageRow(req_id=rid, covered_by=covered, note=row.note.strip()))
+        eligible = [r.id for r in reqs if r.kind in _COVERAGE_KINDS]
+        rated = {c.req_id for c in coverage}
+        unrated = [rid for rid in eligible if rid not in rated]
+        if unrated and len(unrated) == len(eligible):
+            if "не выполнен проход проверки набора «completeness»" not in self.incomplete:
+                self.warnings.append("Покрытие требований критериями приёмки моделью не оценено")
+                self.incomplete.append("не получено покрытие требований критериями приёмки")
+        elif unrated:
+            self.warnings.append(
+                f"Покрытие не оценено для требований ({len(unrated)}): {', '.join(unrated)}; "
+                "они считаются непокрытыми"
+            )
+            coverage += [CoverageRow(req_id=rid, note="Покрытие моделью не оценено") for rid in unrated]
         order = {r.id: i for i, r in enumerate(reqs)}
         coverage.sort(key=lambda c: order.get(c.req_id, 0))
         return assessments, findings, coverage, overview
@@ -642,47 +744,35 @@ class Pipeline:
                     prompts.SYSTEM,
                     prompts.review_prompt(numbered, block, len(chunk)),
                     ReviewResponse,
-                    label=f"{chunk[0]}–{chunk[-1]}",
-                )
+                    label=f"замечаний: {len(chunk)}",
+                ).decisions
             except LLMError as exc:
+                # Обрезанный ответ лечится меньшим списком: проверяем половины по отдельности.
+                if isinstance(exc, LLMTruncatedError) and len(chunk) > 1:
+                    half = len(chunk) // 2
+                    return (run_chunk(chunk[:half]) or []) + (run_chunk(chunk[half:]) or [])
                 self.warnings.append(f"Самопроверка части замечаний не выполнена: {exc}")
+                self.incomplete.append(_REVIEW_INCOMPLETE)
                 return None
 
         decisions = {}
-        for resp in self._map(run_chunk, chunks):
-            if resp is None:
+        for chunk, found in zip(chunks, self._map(run_chunk, chunks), strict=True):
+            if found is None:
                 continue
-            for d in resp.decisions:
-                key = d.id.strip().upper().replace("Ф", "F")
+            for d in found:
+                key = _temp_id(d.id)
                 if key in temp:
                     decisions[key] = d
-        # Сначала исключения, затем объединения — чтобы не объединять с исключённым.
-        for tid, d in decisions.items():
-            if d.decision == "drop":
-                temp[tid].status = "rejected"
-                temp[tid].review_note = "Отклонено при самопроверке: " + (d.reason or "ложное срабатывание")
-        for tid, d in decisions.items():
-            f = temp[tid]
-            if d.decision == "merge":
-                target_id = (d.merge_into or "").strip().upper()
-                target = temp.get(target_id)
-                if target is None or target is f or target.status != "confirmed":
-                    continue
-                f.status = "rejected"
-                f.merged_into = target_id
-                f.review_note = f"Объединено с замечанием {target_id}: " + (d.reason or "дубликат")
-                for ev in f.evidence:
-                    if all(ev.line_start != e.line_start for e in target.evidence) and ev.verified:
-                        target.evidence.append(ev)
-                for rid in f.req_ids:
-                    if rid not in target.req_ids:
-                        target.req_ids.append(rid)
-            if f.status == "confirmed" and d.severity and d.severity != f.severity:
-                f.review_note = (
-                    f"Серьёзность изменена при самопроверке: {f.severity} → {d.severity}. {d.reason}".strip()
+            skipped = sum(1 for t in chunk if t not in decisions)
+            if skipped:
+                self.warnings.append(
+                    f"Самопроверка не вернула решения по замечаниям: {skipped} из {len(chunk)}"
                 )
-                f.severity = d.severity
-        # Ссылки «объединено с F012» заменим на итоговые ID после нумерации.
+                if skipped * 10 > len(chunk):
+                    self.incomplete.append(_REVIEW_INCOMPLETE)
+        self.incomplete[:] = dict.fromkeys(self.incomplete)
+        _apply_review(temp, decisions)
+        # Ссылки на временные номера F012 заменим на итоговые ID после нумерации.
         self._temp_ids = temp
 
     # ================================================================== 6. нумерация и статусы
@@ -708,13 +798,20 @@ class Pipeline:
         for i, f in enumerate(others, 1):
             f.id = f"О-{i:02d}"
         temp = self._temp_ids
+        doc_ids = {r.doc_id for r in reqs if r.doc_id}
+
+        def final_id(m: re.Match) -> str:
+            tid = _temp_id(m.group(0))
+            # Обозначение из самого документа не трогаем, даже если оно похоже на внутренний номер.
+            if m.group(0) in doc_ids or tid not in temp:
+                return m.group(0)
+            return temp[tid].id
+
         for f in findings:
             if f.merged_into in temp:
                 f.merged_into = temp[f.merged_into].id
-            if f.review_note and "замечанием F" in f.review_note:
-                m = re.search(r"замечанием (F\d+)", f.review_note)
-                if m and m.group(1) in temp:
-                    f.review_note = f.review_note.replace(m.group(1), temp[m.group(1)].id)
+            if f.review_note and temp:
+                f.review_note = _TEMP_REF.sub(final_id, f.review_note)
         findings.sort(key=lambda f: (f.status != "confirmed", key(f)))
 
     @staticmethod
@@ -739,12 +836,12 @@ class Pipeline:
             statuses: dict[str, str] = {}
             for c in INDIVIDUAL:
                 conf = [t for code, t in effective if code == c.code]
-                rejected = [f for f in own if f.criterion == c.code and f.status != "confirmed"]
+                rejected = [f for f in own if f.criterion == c.code and f.status == "rejected"]
                 mark = (item.checklist.get(c.code, "") if item else "").lower()
                 if conf:
                     worst = min(SEVERITY_ORDER[f.severity] for f in conf)
                     statuses[c.code] = "fail" if worst <= SEVERITY_ORDER["major"] else "warn"
-                elif item is None or mark.startswith("n"):
+                elif not mark or mark.startswith("n"):
                     statuses[c.code] = "na"
                 elif mark.startswith("f") and not rejected:
                     statuses[c.code] = "warn"
@@ -791,18 +888,22 @@ class Pipeline:
         findings: list[Finding],
         coverage: list[CoverageRow],
         checks: list[RequirementCheck],
+        checked: set[str] | None = None,
     ) -> Stats:
         conf = [f for f in findings if f.status == "confirmed"]
         with_findings = {c.req_id for c in checks if c.finding_ids}
-        considered = [
-            c for c in coverage if any(r.id == c.req_id and r.kind in _COVERAGE_KINDS for r in reqs)
-        ]
-        ratio = (sum(1 for c in considered if c.covered_by) / len(considered)) if considered else None
+        # Непроверенное требование не считается чистым.
+        clean = [r for r in reqs if r.id not in with_findings and (checked is None or r.id in checked)]
+        # Доля считается от всех требований, которые должны проверяться критериями приёмки.
+        eligible = {r.id for r in reqs if r.kind in _COVERAGE_KINDS}
+        covered = {c.req_id for c in coverage if c.covered_by} & eligible
+        rated = eligible & {c.req_id for c in coverage}
+        ratio = len(covered) / len(eligible) if rated else None
         return Stats(
             requirements=len(reqs),
             with_doc_id=sum(1 for r in reqs if r.doc_id),
             with_findings=len(with_findings),
-            without_findings=len(reqs) - len(with_findings),
+            without_findings=len(clean),
             findings_total=len(conf),
             by_severity={s: sum(1 for f in conf if f.severity == s) for s in ("critical", "major", "minor")},
             by_criterion=dict(Counter(f.criterion for f in conf)),
@@ -873,6 +974,9 @@ class Pipeline:
             f"незначительных {stats.by_severity.get('minor', 0)}); требований без замечаний: "
             f"{stats.without_findings}; покрытие критериями приёмки: {cov}."
         )
+        unchecked = stats.requirements - stats.with_findings - stats.without_findings
+        if unchecked > 0:
+            stats_text += f" Не проверено требований: {unchecked}."
         valid_ids = {f.id for f in conf}
         try:
             resp = self.session.ask_json(
@@ -901,7 +1005,8 @@ class Pipeline:
                 priorities=priorities,
                 incomplete=list(self.incomplete),
             )
-        except LLMError as exc:
+        except (LLMError, LLMAbortError) as exc:
+            # Все проверки уже выполнены, а готовность считает код: лимит на этом шаге не отменяет отчёт.
             self.warnings.append(f"Итоговое заключение сформировано без модели: {exc}")
             return Verdict(
                 development=dev,
@@ -923,8 +1028,7 @@ def _literal_doc_id(doc_id: str, quote: str, doc_norm: str, span: str = "") -> b
     """Идентификатор считается настоящим, если он есть в тексте документа или им начинается цитата
     либо одна из строк самого требования (``span``).
 
-    Второй случай — составные подписи вида «Логика работы метода, п. 4» или «Статус 401»,
-    где в документе написано «4. …», «401. …» или отдельная строка «**404**».
+    Второй случай — составные подписи вида «Название раздела, п. 4», где в документе написано «4. …».
     """
     nid = normalize(doc_id).strip(" .")
     if nid and nid in doc_norm:
@@ -937,6 +1041,148 @@ def _literal_doc_id(doc_id: str, quote: str, doc_norm: str, span: str = "") -> b
         return False
     starts = re.compile(rf"^{re.escape(tail)}(?![\w-])")
     return any(starts.match(normalize(text)) for text in [quote, *span.splitlines()])
+
+
+def _is_http_status_label(doc_id: str, kind: str = "") -> bool:
+    """«Статус 404», «201 Created» или голый код ответа в описании интерфейса."""
+    value = doc_id.strip().strip("*. ")
+    if _HTTP_STATUS_LABEL.match(value):
+        return True
+    return value in _HTTP_CODES and (kind or "").strip().lower() == "api"
+
+
+# Внутренние номера самопроверки в тексте модели.
+_TEMP_REF = re.compile(r"(?<!\w)F\d{2,4}(?!\w)")
+
+
+def _temp_id(value: str) -> str:
+    m = re.fullmatch(r"\s*[FfФф]?-?0*(\d+)\s*", value or "")
+    return f"F{int(m.group(1)):03d}" if m else ""
+
+
+def _apply_review(temp: dict[str, Finding], decisions: dict) -> None:
+    """Исключения, изменения серьёзности и объединения дублей по решениям рецензента."""
+    for tid, d in decisions.items():
+        f = temp[tid]
+        if d.decision == "drop":
+            f.status = "rejected"
+            f.review_note = "Отклонено при самопроверке: " + (d.reason or "ложное срабатывание")
+        elif d.severity and d.severity != f.severity:
+            f.review_note = (
+                f"Серьёзность изменена при самопроверке: {f.severity} → {d.severity}. {d.reason}".strip()
+            )
+            f.severity = d.severity
+
+    merges = {
+        tid: _temp_id(d.merge_into or "")
+        for tid, d in decisions.items()
+        if d.decision == "merge" and _temp_id(d.merge_into or "") not in ("", tid)
+    }
+
+    def root_of(tid: str) -> str | None:
+        """Замечание в конце цепочки A → B → C; None — цикл или цепочка ведёт в никуда."""
+        seen = {tid}
+        cur = merges[tid]
+        while cur in merges:
+            if cur in seen:
+                return None
+            seen.add(cur)
+            cur = merges[cur]
+        if cur in seen or cur not in temp or temp[cur].status != "confirmed":
+            return None
+        return cur
+
+    # Корни вычисляются до изменений, чтобы результат не зависел от порядка решений.
+    roots = {tid: root_of(tid) for tid in merges}
+    for tid, target_id in roots.items():
+        if target_id is None:
+            continue
+        f, target = temp[tid], temp[target_id]
+        f.status = "rejected"
+        f.merged_into = target_id
+        f.review_note = f"Объединено с замечанием {target_id}: " + (decisions[tid].reason or "дубликат")
+        if SEVERITY_ORDER[f.severity] < SEVERITY_ORDER[target.severity]:
+            note = f"Серьёзность повышена при объединении дублей: {target.severity} → {f.severity}."
+            target.review_note = f"{target.review_note} {note}" if target.review_note else note
+            target.severity = f.severity
+        for ev in f.evidence:
+            if all(ev.line_start != e.line_start for e in target.evidence) and ev.verified:
+                target.evidence.append(ev)
+        for rid in f.req_ids:
+            if rid not in target.req_ids:
+                target.req_ids.append(rid)
+
+
+_LINE_RANGE = re.compile(r"(?<!\w)L(\d{1,5})\s*[–—-]\s*L?(\d{1,5})(?!\w)")
+_LINE_REF = re.compile(
+    r"(?<!\w)(?:(?P<prep>[Вв]|[Нн]а)\s+|(?P<word>[Сс]трок[а-я]*)\s+)?L(?P<num>\d{1,5})(?!\w)"
+)
+
+
+def _line_refs(text: str, doc: Document) -> str:
+    """«L052» в тексте модели → «строка 52». Обозначения из самого документа не меняются."""
+    if not text or "L" not in text:
+        return text
+    width = len(str(doc.line_count))
+
+    def is_ref(digits: str) -> bool:
+        if not (len(digits) >= 2 or width == 1) or not 0 < int(digits) <= doc.line_count:
+            return False
+        return not re.search(rf"(?<!\w)L{digits}(?!\w)", doc.text)
+
+    def span(m: re.Match) -> str:
+        if not (is_ref(m.group(1)) and is_ref(m.group(2))):
+            return m.group(0)
+        before = m.string[: m.start()].rstrip().lower()
+        if re.search(r"строк[а-я]*$", before):
+            label = ""
+        else:
+            label = "строках " if re.search(r"(?<!\w)(?:в|на)$", before) else "строки "
+        return f"{label}{int(m.group(1))}–{int(m.group(2))}"
+
+    def single(m: re.Match) -> str:
+        if not is_ref(m.group("num")):
+            return m.group(0)
+        n = int(m.group("num"))
+        if m.group("word"):
+            return f"{m.group('word')} {n}"
+        if m.group("prep"):
+            return f"{m.group('prep')} строке {n}"
+        return f"строка {n}"
+
+    return _LINE_REF.sub(single, _LINE_RANGE.sub(span, text))
+
+
+def _humanize_result(doc: Document, result: AnalysisResult) -> None:
+    """Ссылки на строки во всех текстах моделей; цитаты документа остаются дословными."""
+
+    def fix(obj, *fields: str) -> None:
+        for name in fields:
+            value = getattr(obj, name)
+            if value:
+                setattr(obj, name, _line_refs(value, doc))
+
+    for f in result.findings:
+        fix(f, "title", "description", "recommendation", "review_note")
+    for r in result.requirements:
+        fix(r, "summary")
+    for e in result.excluded:
+        fix(e, "reason")
+    for c in result.checks:
+        fix(c, "rewrite")
+    for s in result.set_checks:
+        fix(s, "summary")
+    for row in result.coverage:
+        fix(row, "note")
+    fix(result, "set_overview")
+    if result.verdict:
+        fix(result.verdict, "summary", "development_rationale", "testing_rationale")
+        for p in result.verdict.priorities:
+            fix(p, "title", "action", "question", "acceptance")
+    for q in result.questions:
+        fix(q, "question", "context", "risk")
+        for o in q.options:
+            fix(o, "text", "outcome")
 
 
 _REQ_WORDS = re.compile(

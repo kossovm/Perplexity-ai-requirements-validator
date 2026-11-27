@@ -24,7 +24,7 @@ def test_sample_document_signals(fixtures):
 
 
 def test_precise_wording_is_not_flagged(tmp_path):
-    hits = _lint_text(tmp_path, "# Д\n\nНе более одного уведомления: максимум один push в месяц.\n")
+    hits = _lint_text(tmp_path, "# Д\n\nНе более одного письма: максимум одна рассылка в сутки.\n")
     assert hits == []
 
 
@@ -39,7 +39,7 @@ def test_unfilled_template_choices_are_grouped(tmp_path):
 
 
 def test_mixed_currency_units_and_empty_section(tmp_path):
-    text = "# Д\n\n## Данные\n\nСумма в тиынах, порог в тенге.\n\n## Тестирование\n\n## Итог\n\nТекст.\n"
+    text = "# Д\n\n## Данные\n\nСумма в копейках, лимит в рублях.\n\n## Тестирование\n\n## Итог\n\nТекст.\n"
     hits = _lint_text(tmp_path, text)
     assert any(h.rule == "DATA-UNITS" and h.line == 5 for h in hits)
     assert any(h.rule == "DOC-EMPTY" and h.fragment == "Тестирование" for h in hits)

@@ -66,7 +66,7 @@ def load_document(path: str | Path) -> Document:
         format=fmt,
         lines=lines,
         title=(title or path.stem).strip(),
-        sha256=file_sha256(path),
+        sha256=file_sha256(path, text=fmt in ("markdown", "text", "html")),
         size_bytes=path.stat().st_size,
         pages=pages,
         warnings=warnings,
@@ -297,7 +297,7 @@ def _pdf_page_items(page, pno: int) -> list[dict]:
         clean_rows = []
         for row in rows:
             cells = [_WRAP_HYPHEN.sub(r"\1-\2", " ".join((c or "").split())) for c in row]
-            # Пустые строки таблицы сохраняем: незаполненный блок (например, согласования) — тоже сигнал.
+            # Пустые строки таблицы сохраняем: незаполненный блок (например, лист подписей) — тоже сигнал.
             clean_rows.append("| " + " | ".join(cells) + " |")
         if not any(row.strip("| ") for row in clean_rows):
             continue
@@ -341,8 +341,8 @@ def _pdf_page_items(page, pno: int) -> list[dict]:
 def _visible_hyphens(text: str) -> str:
     """Многие шрифты PDF отдают обычный дефис как невидимый мягкий перенос (U+00AD).
 
-    Без замены модель видит «Ф\xad2» вместо «Ф-2» и хуже связывает требование со ссылками на него:
-    на документе из задания полнота слабой модели падала с 26 до 19 из 27 эталонных дефектов.
+    Без замены модель видит разорванный идентификатор вместо «REQ-2» и хуже связывает требование
+    со ссылками на него.
     """
     return text.replace("\xad", "-")
 

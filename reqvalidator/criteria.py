@@ -47,7 +47,7 @@ INDIVIDUAL: tuple[Criterion, ...] = (
         "Однозначность",
         "individual",
         "ISO/IEC/IEEE 29148 п. 5.2.5 c, 5.2.7; IEEE 830 п. 4.3.2",
-        "Допускает единственное толкование: нет размытых слов («быстро», «в момент», «и далее»), "
+        "Допускает единственное толкование: нет размытых слов («быстро», «своевременно», «и так далее»), "
         "неясных ссылок и местоимений, неопределённых терминов, единиц измерения, часовых поясов, границ.",
     ),
     Criterion(
@@ -323,10 +323,17 @@ def normalize_criterion(value: str, scope: str | None = None) -> str | None:
     return None
 
 
-def normalize_severity(value: str | None) -> str:
+def recognize_severity(value: str | None) -> str | None:
+    """Серьёзность по ответу модели; None — значение не распознано."""
     low = (value or "").strip().lower()
     if low.startswith(("crit", "крит", "block", "блок", "high", "высок")):
         return "critical"
     if low.startswith(("maj", "сущ", "med", "сред", "знач")):
         return "major"
-    return "minor"
+    if low.startswith(("min", "незнач", "несущ", "мелк", "low", "низк", "мало")):
+        return "minor"
+    return None
+
+
+def normalize_severity(value: str | None) -> str:
+    return recognize_severity(value) or "minor"

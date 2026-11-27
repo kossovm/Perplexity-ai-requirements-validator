@@ -1,10 +1,14 @@
-"""Командная строка: ``python -m reqvalidator <документ> <отчёт.md>``."""
+"""Командная строка: ``python main.py --input <документ> --output <отчёт.md>``.
+
+Равнозначные формы: ``python -m reqvalidator <документ> <отчёт.md>`` и команда ``reqvalidator``.
+"""
 
 from __future__ import annotations
 
 import argparse
 import contextlib
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -23,6 +27,9 @@ log = logging.getLogger("reqvalidator")
 
 EXIT_OK, EXIT_ERROR, EXIT_CONFIG, EXIT_DOCUMENT, EXIT_LLM = 0, 1, 2, 3, 4
 
+PRIORITY_TEXT = {"blocker": "блокирующий", "high": "важный", "normal": "обычный"}
+QUESTIONS_IN_SUMMARY = 3
+
 
 def build_parser() -> argparse.ArgumentParser:
     formats = ", ".join(sorted({s.lstrip(".") for s in SUPPORTED_SUFFIXES}))
@@ -33,20 +40,41 @@ def build_parser() -> argparse.ArgumentParser:
             "и IEEE Std 830-1998. Читает документ, проверяет каждое требование и набор целиком, "
             "записывает отчёт на русском языке."
         ),
-        epilog="Пример: python -m reqvalidator docs/requirements.md reports/report.md",
+        epilog=(
+            "Пример: python main.py --input docs/requirements.md --output report.md "
+            "(равнозначно: python main.py docs/requirements.md report.md)"
+        ),
     )
     p.add_argument("input", nargs="?", type=Path, help=f"файл требований ({formats})")
     p.add_argument(
         "output",
         nargs="?",
         type=Path,
-        help="файл отчёта (.md; при расширении .json — только JSON). По умолчанию reports/<имя>-report.md",
+        help="файл отчёта (.md; при расширении .json — только JSON). По умолчанию output/<имя>-report.md",
+    )
+    p.add_argument(
+        "-i",
+        "--input",
+        dest="input_option",
+        type=Path,
+        metavar="ФАЙЛ",
+        help="файл требований (вместо первого позиционного аргумента)",
+    )
+    p.add_argument(
+        "-o",
+        "--output",
+        dest="output_option",
+        type=Path,
+        metavar="ОТЧЁТ",
+        help="файл отчёта (вместо второго позиционного аргумента)",
     )
     p.add_argument("--provider", choices=PROVIDERS, help="провайдер LLM (по умолчанию LLM_PROVIDER из .env)")
     p.add_argument("--model", help="модель (по умолчанию из .env, например GEMINI_MODEL)")
     p.add_argument("--effort", help="уровень рассуждений для anthropic / claude-cli (low … max)")
     p.add_argument("--env-file", type=Path, help="путь к файлу настроек (по умолчанию ./.env)")
-    p.add_argument("--batch-size", type=int, help="требований в одном запросе проверки (по умолчанию 6)")
+    p.add_argument(
+        "--batch-size", type=int, help="требований в одном запросе проверки (по умолчанию 6, для gemini — 10)"
+    )
     p.add_argument("--concurrency", type=int, help="параллельных запросов к модели")
     p.add_argument("--no-review", action="store_true", help="не выполнять этап самопроверки замечаний")
     p.add_argument("--no-cache", action="store_true", help="не использовать кэш ответов модели")
@@ -88,11 +116,84 @@ def _utf8_console() -> None:
             stream.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
 
 
+def _merge_forms(args: argparse.Namespace) -> str | None:
+    """Свести ``--input``/``--output`` к позиционным аргументам; вернуть текст ошибки при конфликте."""
+    for name in ("input", "output"):
+        option = getattr(args, f"{name}_option")
+        if option is None:
+            continue
+        positional = getattr(args, name)
+        if positional is not None:
+            return (
+                f"Параметр --{name} задан вместе с позиционным аргументом «{positional}». "
+                "Используйте одну форму: python main.py --input <документ> --output <отчёт.md>"
+            )
+        setattr(args, name, option)
+    return None
+
+
+def _write_problem(path: Path) -> str | None:
+    """Почему в ``path`` нельзя записать файл (``None`` — можно). Ничего после себя не оставляет."""
+    try:
+        if path.is_dir():
+            return f"{path} — это каталог, а нужен путь к файлу"
+        if path.exists():
+            with path.open("ab"):  # открытие на дозапись не меняет содержимое
+                return None
+        parent = path.parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        if not parent.is_dir():
+            return f"{parent} — не каталог, создать в нём {path} нельзя"
+        # Если каталог уже есть, проверяем и само имя файла; иначе — ближайший существующий каталог.
+        probe = path if parent == path.parent else parent / f".reqvalidator-probe-{os.getpid()}"
+        with probe.open("xb"):
+            pass
+        probe.unlink()
+    except (OSError, ValueError) as exc:
+        return f"нет возможности записать {path}: {exc}"
+    return None
+
+
+def _questions_path(output: Path) -> Path:
+    return output.with_name(f"{output.stem}-questions.md")
+
+
+def _check_outputs(input_path: Path, output: Path, json_path: Path | None) -> str | None:
+    """Проверить пути результатов до обращения к модели, чтобы прогон не пропал на записи."""
+    targets = [p for p in (output, json_path) if p is not None]
+    side = [_questions_path(output)] if output.name and output.suffix.lower() != ".json" else []
+    source = input_path.resolve()
+    if any(p.resolve() == source for p in targets + side):
+        return f"отчёт перезаписал бы проверяемый документ {input_path}"
+    if json_path is not None and json_path.resolve() == output.resolve():
+        return f"отчёт и JSON-копия указывают на один файл: {output}"
+    for path in targets + side:
+        problem = _write_problem(path)
+        if problem:
+            return problem
+    return None
+
+
+def _print_questions(result: AnalysisResult, output: Path, written: list[Path]) -> None:
+    if result.questions:
+        shown = result.questions[:QUESTIONS_IN_SUMMARY]
+        print(f"Уточняющие вопросы (всего {len(result.questions)}, ниже первые {len(shown)}):")
+        for q in shown:
+            number = f"{q.id} " if q.id else ""
+            to = f" (кому: {q.addressee})" if q.addressee else ""
+            print(f"  {number}[{PRIORITY_TEXT[q.priority]}] {q.question}{to}")
+    path = _questions_path(output)
+    # Без вопросов в этом прогоне оставшийся от прошлого файл не показываем.
+    if path.is_file() and (result.questions or path in written):
+        print(f"Файл вопросов: {path}")
+
+
 def _verify(input_path: Path | None, json_path: Path) -> int:
     """Сверка готового отчёта с документом; ключ модели не нужен."""
     if input_path is None:
         log.error(
-            "Укажите документ: python -m reqvalidator docs/requirements.md --verify reports/report.json"
+            "Укажите документ: python main.py --input docs/requirements.md --verify reports/report.json"
         )
         return EXIT_CONFIG
     try:
@@ -124,6 +225,11 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     _setup_logging(args.verbose, args.quiet)
 
+    conflict = _merge_forms(args)
+    if conflict:
+        log.error("%s", conflict)
+        return EXIT_CONFIG
+
     if args.verify_json:
         return _verify(args.input, args.verify_json)
 
@@ -153,17 +259,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.input is None:
         build_parser().print_usage(sys.stderr)
         log.error(
-            "Укажите путь к файлу требований, например: python -m reqvalidator docs/requirements.md "
-            "reports/report.md"
+            "Укажите путь к файлу требований, например: python main.py --input docs/requirements.md "
+            "--output report.md"
         )
         return EXIT_CONFIG
 
-    output: Path = args.output or Path("reports") / f"{args.input.stem}-report.md"
+    # Без --output пишем в output/ (в .gitignore), чтобы не перезаписать отчёт, лежащий в репозитории.
+    output: Path = args.output or Path("output") / f"{args.input.stem}-report.md"
+    if not output.name:  # «.», «/» — у такого пути нет имени файла
+        log.error("Ошибка настройки: %s — это каталог, а нужен путь к файлу отчёта", output)
+        return EXIT_CONFIG
     json_path = (
         None
         if args.no_json or output.suffix.lower() == ".json"
         else (args.json_path or output.with_suffix(".json"))
     )
+    problem = _check_outputs(args.input, output, json_path)
+    if problem:
+        log.error("Ошибка настройки: %s", problem)
+        return EXIT_CONFIG
 
     try:
         doc = load_document(args.input)
@@ -207,10 +321,14 @@ def main(argv: list[str] | None = None) -> int:
         log.error("Прервано пользователем")
         return EXIT_ERROR
 
-    written = write_report(result, output, json_path)
+    try:
+        written = write_report(result, output, json_path)
+    except OSError as exc:
+        log.error("Не удалось записать отчёт: %s", exc)
+        return EXIT_ERROR
     st = result.stats
     v = result.verdict
-    print(f"Отчёт записан: {written[0]}" + (f" (JSON: {written[1]})" if len(written) > 1 else ""))
+    print(f"Отчёт записан: {output}" + (f" (JSON: {json_path})" if json_path else ""))
     print(
         f"Требований: {st.requirements}; замечаний: {st.findings_total} "
         f"(критичных {st.by_severity.get('critical', 0)}, существенных {st.by_severity.get('major', 0)}, "
@@ -218,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if v:
         print(f"Итог: разработка — {READY_TEXT[v.development][1]}; тестирование — {READY_TEXT[v.testing][1]}")
+    _print_questions(result, output, written)
     for w in result.run.warnings:
         log.warning("Предупреждение: %s", w)
     return EXIT_OK

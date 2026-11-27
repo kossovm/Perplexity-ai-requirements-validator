@@ -34,9 +34,9 @@ def test_locate_prefers_occurrence_near_hint():
 
 
 def test_locate_elided_and_fuzzy_quotes():
-    d = _doc(["Держатель карты задаёт порог от 1 000 до 5 000 включительно. По умолчанию выключено."])
-    assert d.locate("Держатель карты задаёт порог … По умолчанию выключено").line_start == 1
-    fuzzy = d.locate("Держатель карты задает порог от 1000 до 5 000 включительно")
+    d = _doc(["Оператор склада задаёт лимит от 2 000 до 7 000 включительно. По умолчанию отключено."])
+    assert d.locate("Оператор склада задаёт лимит … По умолчанию отключено").line_start == 1
+    fuzzy = d.locate("Оператор склада задает лимит от 2000 до 7 000 включительно")
     assert fuzzy is not None and not fuzzy.exact and fuzzy.score >= 0.8
 
 

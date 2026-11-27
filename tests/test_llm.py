@@ -371,6 +371,14 @@ def test_claude_cli_success_and_errors(monkeypatch):
     with pytest.raises(LLMAbortError, match="лимит Claude Code"):
         client.complete("s", "p")
 
+    def too_long(cmd, **kw):
+        text = "API Error: Claude's response exceeded the 32000 output token maximum."
+        return subprocess.CompletedProcess(cmd, 1, json.dumps({"is_error": True, "result": text}), "")
+
+    monkeypatch.setattr(subprocess, "run", too_long)
+    with pytest.raises(LLMTruncatedError):  # конвейер делит такой запрос, а не теряет пакет
+        client.complete("s", "p")
+
 
 def test_gemini_falls_back_to_next_model_when_overloaded():
     overloaded = [

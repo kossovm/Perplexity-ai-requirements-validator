@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
+from html import escape
 from pathlib import Path
 
 from reqvalidator.criteria import BY_CODE, DEFECT_TYPES, INDIVIDUAL, SET, SEVERITIES
-from reqvalidator.models import AnalysisResult, Finding
+from reqvalidator.models import AnalysisResult, Finding, Question
+
+log = logging.getLogger("reqvalidator")
 
 STATUS_ICON = {"pass": "✅", "warn": "⚠️", "fail": "❌", "na": "—"}
 STATUS_TEXT = {"pass": "соответствует", "warn": "есть замечания", "fail": "нарушение", "na": "не применимо"}
@@ -41,6 +47,10 @@ PROVIDER_RU = {
     "claude-cli": "Claude Code CLI",
 }
 CRITICAL_GROUPS = ("contradiction", "unverifiable", "incomplete")
+PRIORITY_TEXT = {"blocker": "⛔ блокирующий", "high": "🔶 высокий", "normal": "▫️ обычный"}
+PRIORITY_ORDER = {"blocker": 0, "high": 1, "normal": 2}
+QUESTION_FORMS = ("вопрос", "вопроса", "вопросов")
+NO_ADDRESSEE = "адресат не указан"
 
 
 # ---------------------------------------------------------------------------- утилиты
@@ -96,11 +106,13 @@ def sev_label(sev: str) -> str:
     return f"{SEV_ICON[sev]} {SEVERITIES[sev][0].lower()}"
 
 
-_TRANSLIT = str.maketrans({"Т": "t", "Р": "r", "Д": "d", "О": "o", "т": "t", "р": "r", "д": "d", "о": "o"})
+_TRANSLIT = str.maketrans(
+    {"Т": "t", "Р": "r", "Д": "d", "О": "o", "В": "v", "т": "t", "р": "r", "д": "d", "о": "o", "в": "v"}
+)
 
 
 def anchor(identifier: str) -> str:
-    """Якорь для ID требования/замечания: «ТР-05» → «tr-05» (работает в GitHub и любом HTML)."""
+    """Якорь для ID требования, замечания или вопроса: «ТР-05» → «tr-05» (GitHub и любой HTML)."""
     return identifier.translate(_TRANSLIT).lower()
 
 
@@ -113,6 +125,8 @@ def links(ids: list[str]) -> str:
 
 
 SECTIONS = (
+    ("brief", "Главное за минуту"),
+    ("questions", "Вопросы владельцу требований"),
     ("passport", "1. Паспорт прогона"),
     ("method", "2. Методика"),
     ("segmentation", "3. Нарезка требований"),
@@ -120,6 +134,7 @@ SECTIONS = (
     ("set", "5. Проверка всего набора"),
     ("summary", "6. Сводка"),
     ("verdict", "7. Итог"),
+    ("architecture", "Архитектура прогона"),
     ("appendix", "Приложения"),
 )
 
@@ -127,6 +142,222 @@ SECTIONS = (
 def crit_label(code: str) -> str:
     c = BY_CODE.get(code)
     return f"{code} {c.name}" if c else code
+
+
+@contextmanager
+def details(out: list[str], summary_html: str, is_open: bool = False) -> Iterator[None]:
+    """Сворачиваемый блок. ``summary_html`` — HTML: Markdown внутри <summary> не обрабатывается."""
+    out.extend(["<details open>" if is_open else "<details>", f"<summary>{summary_html}</summary>", ""])
+    yield
+    if out[-1] != "":
+        out.append("")
+    out.extend(["</details>", ""])
+
+
+def split_dropped(findings: list[Finding]) -> tuple[list[Finding], list[Finding], list[Finding]]:
+    """Не вошедшие в отчёт: отклонённые, объединённые с другими (дубликаты) и без цитаты в документе."""
+    rejected = [f for f in findings if f.status == "rejected" and not f.merged_into]
+    merged = [f for f in findings if f.status == "rejected" and f.merged_into]
+    unverified = [f for f in findings if f.status == "unverified"]
+    return rejected, merged, unverified
+
+
+def ordered_questions(res: AnalysisResult) -> list[Question]:
+    """Вопросы по убыванию приоритета; вопросу без ID присваивается номер (копия, результат не меняется)."""
+    numbered = [
+        q if q.id else q.model_copy(update={"id": f"В-{i:02d}"}) for i, q in enumerate(res.questions, 1)
+    ]
+    return sorted(numbered, key=lambda q: PRIORITY_ORDER[q.priority])
+
+
+def one_line(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+# ---------------------------------------------------------------------------- архитектура прогона
+# Роль агента → этапы обращений к модели (RunInfo.calls[].stage). Имена — как в журнале прогона.
+AGENTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "Агент-нарезчик",
+        "делит документ на отдельные требования и пересматривает строки, не попавшие в нарезку",
+        ("segment", "segment-coverage"),
+    ),
+    ("Инспектор требований", "проверяет требования пакетами по критериям И1–И9", ("check",)),
+    (
+        "Инспектор набора",
+        "отдельные проходы по всему документу: согласованность, полнота, структура",
+        ("set-consistency", "set-completeness", "set-structure"),
+    ),
+    ("Рецензент", "отклоняет ложные срабатывания, объединяет дубликаты, калибрует серьёзность", ("review",)),
+    (
+        "Агент заключения",
+        "обосновывает готовность и расставляет приоритеты (саму готовность определяют правила кода)",
+        ("verdict",),
+    ),
+    (
+        "Агент-уточнитель",
+        "предлагает вопросы владельцу требований и один раз дозадаёт их по критичным замечаниям без вопроса",
+        ("clarify", "clarify-gaps"),
+    ),
+    (
+        "Рецензент вопросов",
+        "ищет в документе ответ на каждый вопрос и снимает те, где ответ уже есть",
+        ("clarify-review",),
+    ),
+    ("Агент-редактор", "согласует предлагаемые формулировки между собой", ("rewrite-align",)),
+)
+
+
+def mermaid_flow(res: AnalysisResult) -> list[str]:
+    """Схема прогона: только связи, реализованные в коде; необязательные агенты — если вызывались."""
+    stages = {c.stage for c in res.run.calls}
+    rows = [
+        "flowchart TD",
+        '    DOC["Документ"] --> LINT["Линтер (код)"]',
+        '    LINT --> SEG["Агент-нарезчик"]',
+        '    SEG --> COVER{"Код: все строки учтены?"}',
+        '    COVER -- "пропущенные и спорные строки<br>возвращаются модели" --> SEG',
+        '    COVER --> CHECK["Инспектор требований"]',
+        '    CHECK -- "обрезанный, негодный или неполный ответ:<br>пакет дробится и запрашивается снова" --> CHECK',
+        '    COVER --> SET["Инспектор набора"]',
+        '    CHECK --> QUOTE{"Код: сверка цитат с документом"}',
+        "    SET --> QUOTE",
+    ]
+    if res.run.settings.get("review", True):
+        rows += [
+            '    QUOTE --> REVIEW["Рецензент"]',
+            '    REVIEW -- "отклонить, объединить,<br>изменить серьёзность" --> REG["Реестр замечаний"]',
+        ]
+    else:
+        rows.append('    QUOTE --> REG["Реестр замечаний"]')
+    rows += [
+        '    REG --> RULES{"Код: сводка и правила готовности"}',
+        '    RULES --> VERDICT["Агент заключения"]',
+    ]
+    last = "VERDICT"
+    result_label = "Отчёт и вопросы" if "clarify" in stages else "Отчёт"
+    if "clarify" in stages:
+        rows += [
+            '    VERDICT --> ASK["Агент-уточнитель"]',
+            '    ASK --> GATE{"Код: цитата, замечание,<br>разные исходы вариантов"}',
+        ]
+        tail = "GATE"
+        if "clarify-review" in stages:
+            rows += [
+                '    GATE --> QREV["Рецензент вопросов"]',
+                '    QREV -- "снимает вопрос только с цитатой-ответом<br>из документа" --> OPEN',
+            ]
+        else:
+            rows.append(f"    {tail} --> OPEN")
+        rows += [
+            '    OPEN{"Код: по всем критичным<br>замечаниям есть вопрос?"}',
+            '    OPEN -- "нет: один повторный заход" --> GAPS["Агент-уточнитель: дозапрос"]',
+            '    GAPS -- "новые вопросы проходят проверки кода" --> LIMIT',
+            '    OPEN --> LIMIT{"Код: приоритет, лимит, номера"}',
+        ]
+        last = "LIMIT"
+    if "rewrite-align" in stages:
+        rows += [
+            f'    {last} --> EDIT["Агент-редактор"]',
+            '    EDIT --> SAFE{"Код: проверка каждой замены"}',
+        ]
+        last = "SAFE"
+    rows.append(f'    {last} --> OUT["{result_label}"]')
+    return rows
+
+
+def render_architecture(res: AnalysisResult, w) -> None:
+    w(
+        "Оркестратор — обычный код с фиксированным порядком этапов: модель не планирует прогон и не выбирает "
+        "следующий шаг. Агенты ниже — отдельные роли модели со своими промптами и схемами ответа."
+    )
+    w("")
+    w("| Агент | Роль | Обращений к модели | Время обращений |")
+    w("| :--- | :--- | ---: | ---: |")
+    known: set[str] = set()
+    rows = list(AGENTS)
+    for _, _, stages in AGENTS:
+        known.update(stages)
+    other = tuple(dict.fromkeys(c.stage for c in res.run.calls if c.stage not in known))
+    if other:
+        rows.append(("Прочие этапы", ", ".join(other), other))
+    for name, role, stages in rows:
+        calls = [c for c in res.run.calls if c.stage in stages]
+        if not calls:
+            continue
+        cached = sum(c.cached for c in calls)
+        failed = sum(not c.ok for c in calls)
+        notes = [f"из кэша {cached}"] if cached else []
+        if failed:
+            notes.append(f"с ошибкой {failed}")
+        count = f"{len(calls)}" + (f" ({', '.join(notes)})" if notes else "")
+        w(f"| {name} | {cell(role)} | {count} | {fmt_duration(sum(c.duration_s for c in calls))} |")
+    w("| Линтер, сверка цитат, сводка и правила готовности | детерминированный код, без модели | 0 | — |")
+    w("")
+    w("```mermaid")
+    for row in mermaid_flow(res):
+        w(row)
+    w("```")
+    w("")
+    w(
+        "Ещё одна обратная связь действует на каждом обращении: если ответ модели не прошёл проверку схемой, "
+        "ей возвращается текст ошибки и запрашивается исправленный ответ. Время обращений суммируется по "
+        "вызовам, поэтому при параллельном выполнении может превышать длительность прогона."
+    )
+    w("")
+
+
+# ---------------------------------------------------------------------------- вопросы отдельным файлом
+def render_questions(res: AnalysisResult, report_name: str = "") -> str:
+    """Самостоятельный список вопросов для отправки адресатам: по адресатам, с отметками вариантов."""
+    out: list[str] = []
+    w = out.append
+    req_by_id = {r.id: r for r in res.requirements}
+    questions = ordered_questions(res)
+    w(f"# Вопросы по требованиям: «{res.run.document_title}»")
+    w("")
+    if not questions:
+        w("Уточняющих вопросов по этому прогону нет.")
+        w("")
+        return "\n".join(out)
+    w(
+        f"{plural(len(questions), QUESTION_FORMS)} от агента reqvalidator, прогон {fmt_dt(res.run.started_at)}. "
+        "Отметьте один вариант (`[x]`) или впишите свой ответ."
+        + (f" Замечания (Д-xx) и требования (ТР-xx) описаны в отчёте `{report_name}`." if report_name else "")
+    )
+    w("")
+    groups: dict[str, list[Question]] = {}
+    for q in questions:
+        groups.setdefault(one_line(q.addressee) or NO_ADDRESSEE, []).append(q)
+    for addressee, group in groups.items():
+        w(f"## Кому: {addressee} ({len(group)})")
+        w("")
+        for q in group:
+            w(f"### {q.id} · {PRIORITY_TEXT[q.priority]}")
+            w("")
+            w(f"**{one_line(q.question)}**")
+            w("")
+            if q.context:
+                w(f"{one_line(q.context)}")
+                w("")
+            if q.quote:
+                w(f"> «{one_line(q.quote)}»" + (f" — {q.location}" if q.location else ""))
+                w("")
+            for o in q.options:
+                w(f"- [ ] {one_line(o.text)}" + (f" → {one_line(o.outcome)}" if o.outcome else ""))
+            w("- [ ] Другое: ______")
+            w("")
+            if q.risk:
+                w(f"*Риск, если начать без ответа:* {one_line(q.risk)}")
+                w("")
+            related = list(q.finding_ids)
+            for rid in q.req_ids:
+                r = req_by_id.get(rid)
+                related.append(f"{rid} ({r.doc_id})" if r and r.doc_id else rid)
+            if related:
+                w(f"Связано: {', '.join(related)}")
+                w("")
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------------------- Markdown
@@ -164,12 +395,13 @@ def render_markdown(res: AnalysisResult) -> str:
             rows.append(f"«{short(e.quote, 260)}» — {loc}{note}")
         return rows
 
-    def render_finding(f: Finding, heading_level: int = 0) -> None:
+    rendered: set[str] = set()
+
+    def render_finding(f: Finding, with_anchor: bool = True) -> None:
         reqs = ", ".join(ref(x) for x in f.req_ids) if f.req_ids else "набор в целом"
-        head = (
-            f'<a id="{anchor(f.id)}"></a>**{f.id}** · {sev_label(f.severity)} · {crit_label(f.criterion)} — '
-            f"**{f.title}**"
-        )
+        mark = f'<a id="{anchor(f.id)}"></a>' if with_anchor else ""
+        rendered.add(f.id)
+        head = f"{mark}**{f.id}** · {sev_label(f.severity)} · {crit_label(f.criterion)} — **{f.title}**"
         w(head + "  ")
         if f.scope == "set":
             w(f"*Затронутые требования:* {reqs}  ")
@@ -190,20 +422,21 @@ def render_markdown(res: AnalysisResult) -> str:
             w(f"*Самопроверка:* {f.review_note}  ")
         w("")
 
+    critical = [f for f in confirmed if f.severity == "critical"]
+    rejected, merged, unverified = split_dropped(res.findings)
+    questions = ordered_questions(res)
+
+    def places_of(f: Finding, limit: int = 4) -> str:
+        found = list(dict.fromkeys(e.location or "?" for e in f.evidence if e.verified))
+        return "; ".join(found[:limit]) or "—"
+
+    def finding_ref(fid: str) -> str:
+        f = by_id.get(fid)
+        return link(fid) if f else fid
+
     # ------------------------------------------------------------ заголовок
     w(f"# Отчёт о проверке требований: «{run.document_title}»")
     w("")
-    if v:
-        dev_icon, dev_text = READY_TEXT[v.development]
-        test_icon, test_text = READY_TEXT[v.testing]
-        crit = st.by_severity.get("critical", 0)
-        w(
-            f"> **Итог:** разработку — {dev_icon} {dev_text}; тестирование — {test_icon} {test_text}. "
-            f"Выделено {plural(st.requirements, REQ_FORMS)}, подтверждено {plural(st.findings_total, FIND_FORMS)}, "
-            f"из них критичных — {crit}. Подробности — в разделе 7."
-            + (" ⚠️ Проверка выполнена не полностью (см. раздел 7)." if v.incomplete else "")
-        )
-        w("")
     w(
         "Отчёт сформирован автоматически агентом reqvalidator по результату прогона языковой модели. "
         "Каждое замечание привязано к месту документа: цитаты сверены с исходным текстом агентом, "
@@ -212,6 +445,104 @@ def render_markdown(res: AnalysisResult) -> str:
     w("")
     w("**Содержание:** " + " · ".join(f"[{title}](#{key})" for key, title in SECTIONS))
     w("")
+
+    # ------------------------------------------------------------ главное за минуту
+    section("brief", "## Главное за минуту")
+    if v:
+        dev_icon, dev_text = READY_TEXT[v.development]
+        test_icon, test_text = READY_TEXT[v.testing]
+        w("| Готовность | Вывод |")
+        w("| :--- | :--- |")
+        w(f"| Разработка | {dev_icon} **{dev_text}** |")
+        w(f"| Тестирование | {test_icon} **{test_text}** |")
+        w("")
+        if v.incomplete:
+            w("⚠️ **Проверка выполнена не полностью** (подробности — в разделе 7).")
+            w("")
+    blockers = sum(q.priority == "blocker" for q in questions)
+    counts = f"{plural(st.requirements, REQ_FORMS)} · {plural(st.findings_total, FIND_FORMS)}: " + ", ".join(
+        f"{SEV_ICON[k]} {st.by_severity.get(k, 0)} {name}"
+        for k, name in (("critical", "критичных"), ("major", "существенных"), ("minor", "незначительных"))
+    )
+    if st.coverage_ratio is not None:
+        counts += f" · покрытие критериями приёмки {st.coverage_ratio:.0%}"
+    if questions:
+        counts += f" · [вопросов владельцу: {len(questions)}](#questions), блокирующих — {blockers}"
+    w(counts + ".")
+    w("")
+    if critical:
+        w(f"**Критичные дефекты ({len(critical)}):**")
+        w("")
+        for f in critical:
+            w(f"- {SEV_ICON['critical']} {link(f.id)} · {places_of(f, 2)} — {one_line(f.title)}")
+    else:
+        w("**Критичных дефектов не выявлено.**")
+    w("")
+    if v and v.priorities:
+        w("**Исправить в первую очередь** (подробно — в [разделе 7](#verdict)):")
+        w("")
+        for i, p in enumerate(v.priorities[:3], 1):
+            ids = p.finding_ids[:4]
+            more = f" и ещё {len(p.finding_ids) - len(ids)}" if len(p.finding_ids) > len(ids) else ""
+            tail = f" ({', '.join(finding_ref(x) for x in ids)}{more})" if ids else ""
+            w(f"{i}. {one_line(p.title)}{tail}")
+        w("")
+
+    # ------------------------------------------------------------ вопросы
+    section("questions", "## Вопросы владельцу требований")
+    if not questions:
+        w("Уточняющие вопросы в этом прогоне не сформированы.")
+        w("")
+    else:
+        w(
+            "Ответы на эти вопросы нужны, чтобы исправить документ: без решения владельца агент не вправе "
+            "выбирать поведение системы за него."
+        )
+        w("")
+        w("| ID | Приоритет | Кому | Вопрос |")
+        w("| :--- | :--- | :--- | :--- |")
+        for q in questions:
+            w(
+                f"| {link(q.id)} | {PRIORITY_TEXT[q.priority]} | {cell(q.addressee or NO_ADDRESSEE)} | "
+                f"{cell(one_line(q.question))} |"
+            )
+        w("")
+        for q in questions:
+            section(
+                anchor(q.id),
+                f"### {q.id} · {PRIORITY_TEXT[q.priority]} · кому: {one_line(q.addressee) or NO_ADDRESSEE}",
+            )
+            w(f"**{one_line(q.question)}**")
+            w("")
+            if q.context:
+                w(f"*Контекст:* {one_line(q.context)}")
+                w("")
+            if q.quote:
+                w(f"> «{one_line(q.quote)}»  ")
+                w(f"> *{q.location or 'место не указано'}*")
+                w("")
+            if q.options:
+                w("| Вариант ответа | Что изменится |")
+                w("| :--- | :--- |")
+                for o in q.options:
+                    w(f"| {cell(o.text)} | {cell(o.outcome or '—')} |")
+                w("")
+            if q.risk:
+                w(f"*Риск, если начать без ответа:* {one_line(q.risk)}")
+                w("")
+            related = []
+            if q.finding_ids:
+                related.append("замечания: " + ", ".join(finding_ref(x) for x in q.finding_ids))
+            if q.req_ids:
+                related.append("требования: " + ", ".join(ref(x) if x in req_by_id else x for x in q.req_ids))
+            if related:
+                w("*Связано* — " + "; ".join(related) + ".")
+                w("")
+    if res.dropped_questions:
+        with details(out, f"Отсеянные кандидаты в вопросы: {len(res.dropped_questions)}"):
+            for d in res.dropped_questions:
+                reason = f" — *{one_line(d.reason)}*" if d.reason else ""
+                w(f"- {one_line(d.question)}{reason}")
 
     # ------------------------------------------------------------ 1. паспорт
     section("passport", "## 1. Паспорт прогона")
@@ -285,6 +616,19 @@ def render_markdown(res: AnalysisResult) -> str:
         "8. **Итог**: готовность к разработке и тестированию определяется правилами агента по числу и типу "
         "подтверждённых дефектов; модель формулирует обоснование и приоритеты исправлений (раздел 7)."
     )
+    stages = {c.stage for c in run.calls}
+    step = 9
+    if "clarify" in stages:
+        w(
+            f"{step}. **Уточняющие вопросы**: агент-уточнитель предлагает вопросы по дефектам, код проверяет "
+            "цитаты и варианты ответа, рецензент вопросов снимает те, на которые документ уже отвечает."
+        )
+        step += 1
+    if "rewrite-align" in stages:
+        w(
+            f"{step}. **Согласование формулировок**: агент-редактор согласует предлагаемые формулировки между "
+            "собой, код проверяет каждую замену."
+        )
     w("")
     w("| Код | Критерий | Источник | Что проверяется |")
     w("| :--- | :--- | :--- | :--- |")
@@ -350,21 +694,20 @@ def render_markdown(res: AnalysisResult) -> str:
     w("")
     w("### 4.2. Результаты по требованиям")
     w("")
-    for r in res.requirements:
-        chk = checks.get(r.id)
-        own = [by_id[i] for i in (chk.finding_ids if chk else []) if i in by_id]
-        primary = [f for f in own if f.scope == "requirement" and f.req_ids and f.req_ids[0] == r.id]
-        related = [f for f in own if f not in primary]
-        label = r.doc_id or r.locator
-        title = f"{r.id}" + (f" · {label}" if label else "") + f" — {r.summary}"
-        section(anchor(r.id), f"#### {title}")
+    w(
+        "Каждое требование — в сворачиваемом блоке: в заголовке видны оценка и номера замечаний. "
+        "Блоки с критичными дефектами развёрнуты."
+    )
+    w("")
+
+    def requirement_body(r, chk, own: list[Finding], primary: list[Finding]) -> None:
         w(f"> «{r.evidence.quote}»  ")
         w(f"> *{r.evidence.location}; раздел: {place(r) or '—'}; тип: {KIND_RU.get(r.kind, r.kind)}*")
         w("")
         if chk is None or all(s == "na" for s in chk.statuses.values()):
             w("⚠️ Результат проверки не получен (см. предупреждения прогона).")
             w("")
-            continue
+            return
         na = [c.code for c in INDIVIDUAL if chk.statuses.get(c.code) == "na"]
         ok = [c.code for c in INDIVIDUAL if chk.statuses.get(c.code) == "pass"]
         if not own:
@@ -372,7 +715,7 @@ def render_markdown(res: AnalysisResult) -> str:
             line += f" (соответствует: {', '.join(ok)}" + (f"; не применимо: {', '.join(na)})" if na else ")")
             w(line + ".")
             w("")
-            continue
+            return
         sev = Counter(f.severity for f in own)
         parts = [f"{SEV_ICON[k]} {sev[k]}" for k in ("critical", "major", "minor") if sev.get(k)]
         bad = [c.code for c in INDIVIDUAL if chk.statuses.get(c.code) in ("fail", "warn")]
@@ -382,7 +725,8 @@ def render_markdown(res: AnalysisResult) -> str:
         )
         w("")
         for f in primary:
-            render_finding(f)
+            render_finding(f, with_anchor=False)
+        related = [f for f in own if f not in primary]
         if related:
             w("*Дефекты этого требования, описанные в объединённых замечаниях:*")
             w("")
@@ -402,6 +746,31 @@ def render_markdown(res: AnalysisResult) -> str:
             for line in chk.rewrite.strip().splitlines():
                 w(f"> {line}" if line.strip() else ">")
             w("")
+
+    for r in res.requirements:
+        chk = checks.get(r.id)
+        own = [by_id[i] for i in (chk.finding_ids if chk else []) if i in by_id]
+        primary = [f for f in own if f.scope == "requirement" and f.req_ids and f.req_ids[0] == r.id]
+        sev = Counter(f.severity for f in own)
+        if chk is None or all(s == "na" for s in chk.statuses.values()):
+            state = "⚠️ не проверено"
+            primary = []
+        elif not own:
+            state = "✅ без замечаний"
+        else:
+            state = " ".join(f"{SEV_ICON[k]} {sev[k]}" for k in ("critical", "major", "minor") if sev.get(k))
+            state += f" · {', '.join(f.id for f in own[:8])}" + (" …" if len(own) > 8 else "")
+        # Якоря — снаружи блока, чтобы ссылки работали и при свёрнутом содержимом.
+        w("".join(f'<a id="{a}"></a>' for a in [anchor(r.id), *(anchor(f.id) for f in primary)]))
+        w("")
+        label = r.doc_id or r.locator
+        summary = (
+            f"<b>{r.id}</b>"
+            + (f" · {escape(one_line(label), quote=False)}" if label else "")
+            + f" — {escape(short(r.summary, 140), quote=False)} · {state}"
+        )
+        with details(out, summary, is_open=bool(sev.get("critical"))):
+            requirement_body(r, chk, own, primary)
 
     # ------------------------------------------------------------ 5. набор
     section("set", "## 5. Проверка всего набора требований")
@@ -444,6 +813,13 @@ def render_markdown(res: AnalysisResult) -> str:
         w("")
         for f in group:
             render_finding(f)
+    # Страховка: ни одно подтверждённое замечание не должно остаться без описания и якоря.
+    leftover = [f for f in confirmed if f.id not in rendered]
+    if leftover:
+        w("#### Прочие замечания")
+        w("")
+        for f in leftover:
+            render_finding(f)
     w("### 5.4. Покрытие требований критериями приёмки")
     w("")
     if res.coverage:
@@ -454,16 +830,19 @@ def render_markdown(res: AnalysisResult) -> str:
                 "интеграция, нефункциональные, UI, процесс)."
             )
             w("")
-        w("| Требование | Тип | Покрывающие критерии приёмки | Что не покрыто |")
-        w("| :--- | :--- | :--- | :--- |")
-        for row in res.coverage:
-            r = req_by_id.get(row.req_id)
-            covered = ", ".join(ref(x) for x in row.covered_by) or "❌ нет"
-            w(
-                f"| {ref(row.req_id)} | {KIND_RU.get(r.kind, r.kind) if r else ''} | {cell(covered)} | "
-                f"{cell(row.note or '—')} |"
-            )
-        w("")
+        uncovered = sum(not row.covered_by for row in res.coverage)
+        with details(
+            out, f"Матрица покрытия: строк {len(res.coverage)}, без критериев приёмки — {uncovered}"
+        ):
+            w("| Требование | Тип | Покрывающие критерии приёмки | Что не покрыто |")
+            w("| :--- | :--- | :--- | :--- |")
+            for row in res.coverage:
+                r = req_by_id.get(row.req_id)
+                covered = ", ".join(ref(x) for x in row.covered_by) or "❌ нет"
+                w(
+                    f"| {ref(row.req_id)} | {KIND_RU.get(r.kind, r.kind) if r else ''} | {cell(covered)} | "
+                    f"{cell(row.note or '—')} |"
+                )
     else:
         w("Матрица покрытия не получена.")
         w("")
@@ -485,7 +864,8 @@ def render_markdown(res: AnalysisResult) -> str:
     if st.coverage_ratio is not None:
         w(f"- Покрытие критериями приёмки: **{st.coverage_ratio:.0%}**.")
     w(
-        f"- Отклонено при самопроверке: {st.rejected}; не подтверждено цитатой: {st.unverified} (приложение Б)."
+        f"- Отклонено при самопроверке: {len(rejected)}; объединено с другими замечаниями (дубликаты): "
+        f"{len(merged)}; не подтверждено цитатой: {len(unverified)} ([приложение Б](#appendix-b))."
     )
     w("")
     w("| Критерий | 🔴 | 🟠 | 🟡 | Всего |")
@@ -499,28 +879,13 @@ def render_markdown(res: AnalysisResult) -> str:
     w("")
     w("### Критичные дефекты")
     w("")
-    critical = [f for f in confirmed if f.severity == "critical"]
     w(
-        f"Критичных дефектов: **{len(critical)}**. Для непроверяемых, противоречивых и неполных формулировок "
-        "ниже перечислены также существенные дефекты (🟠): они не блокируют работу сами по себе, но требуют "
-        "исправления до утверждения документа."
+        f"Критичных дефектов: **{len(critical)}**. Первыми идут группы, названные в задании: противоречивые, "
+        "непроверяемые и неполные формулировки."
     )
     w("")
-    groups = list(CRITICAL_GROUPS) + [k for k in DEFECT_TYPES if k not in CRITICAL_GROUPS]
-    for g in groups:
-        if g in CRITICAL_GROUPS:
-            items = [f for f in confirmed if f.defect_type == g and f.severity in ("critical", "major")]
-            items.sort(key=lambda f: f.severity != "critical")
-        else:
-            items = [f for f in critical if f.defect_type == g]
-        if not items and g not in CRITICAL_GROUPS:
-            continue
-        w(f"**{DEFECT_TYPES[g]} формулировки**" if g in CRITICAL_GROUPS else f"**{DEFECT_TYPES[g]}**")
-        w("")
-        if not items:
-            w("Не выявлено.")
-            w("")
-            continue
+
+    def defect_table(items: list[Finding]) -> None:
         w("| ID | Серьёзность | Требования | Суть | Место |")
         w("| :--- | :--- | :--- | :--- | :--- |")
         for f in items:
@@ -528,11 +893,43 @@ def render_markdown(res: AnalysisResult) -> str:
             reqs = ", ".join(ref(x) for x in shown) or "набор"
             if len(f.req_ids) > len(shown):
                 reqs += f" и ещё {len(f.req_ids) - len(shown)}"
-            places = (
-                "; ".join(list(dict.fromkeys(e.location or "?" for e in f.evidence if e.verified))[:4]) or "—"
+            w(
+                f"| {link(f.id)} | {SEV_ICON[f.severity]} | {cell(reqs)} | {cell(f.title)} | "
+                f"{cell(places_of(f))} |"
             )
-            w(f"| {link(f.id)} | {SEV_ICON[f.severity]} | {cell(reqs)} | {cell(f.title)} | {cell(places)} |")
         w("")
+
+    def group_title(g: str) -> str:
+        return f"{DEFECT_TYPES[g]} формулировки" if g in CRITICAL_GROUPS else DEFECT_TYPES[g]
+
+    groups = list(CRITICAL_GROUPS) + [k for k in DEFECT_TYPES if k not in CRITICAL_GROUPS]
+    for g in groups:
+        items = [f for f in critical if f.defect_type == g]
+        if not items and g not in CRITICAL_GROUPS:
+            continue
+        w(f"**{group_title(g)}**")
+        w("")
+        if items:
+            defect_table(items)
+        else:
+            major_here = sum(f.defect_type == g and f.severity == "major" for f in confirmed)
+            w("Критичных не выявлено" + (f" (существенных — {major_here}, см. ниже)." if major_here else "."))
+            w("")
+    major = [f for f in confirmed if f.severity == "major" and f.defect_type in CRITICAL_GROUPS]
+    if major:
+        summary = (
+            f"{SEV_ICON['major']} Существенные дефекты противоречивых, непроверяемых и неполных формулировок: "
+            f"{len(major)}"
+        )
+        with details(out, summary):
+            w("Они не блокируют работу сами по себе, но требуют исправления до утверждения документа.")
+            w("")
+            for g in CRITICAL_GROUPS:
+                items = [f for f in major if f.defect_type == g]
+                if items:
+                    w(f"**{group_title(g)}**")
+                    w("")
+                    defect_table(items)
 
     # ------------------------------------------------------------ 7. итог
     section("verdict", "## 7. Итог")
@@ -578,50 +975,69 @@ def render_markdown(res: AnalysisResult) -> str:
         )
         w("")
 
+    # ------------------------------------------------------------ архитектура прогона
+    section("architecture", "## Архитектура прогона")
+    render_architecture(res, w)
+
     # ------------------------------------------------------------ приложения
-    section("appendix", "## Приложение А. Сигналы статического анализатора")
-    if res.lint:
-        w(
-            "Сигналы получены без модели и переданы ей как подсказки; подтверждённые дефекты отражены в разделах 4–5."
-        )
-        w("")
-        w("| Место | Правило | Критерий | Фрагмент | Пояснение |")
-        w("| :--- | :--- | :--- | :--- | :--- |")
-        for h in res.lint:
+    section("appendix", "## Приложения")
+    w('<a id="appendix-a"></a>')
+    w("")
+    with details(out, f"<b>Приложение А. Сигналы статического анализатора</b> — {len(res.lint)}"):
+        if res.lint:
             w(
-                f"| {cell(h.location)} | {cell(h.title)} | {h.criterion} | «{cell(short(h.fragment, 80))}» | "
-                f"{cell(h.message)} |"
+                "Сигналы получены без модели и переданы ей как подсказки; подтверждённые дефекты отражены "
+                "в разделах 4–5."
             )
-    else:
-        w("Сигналов нет.")
+            w("")
+            w("| Место | Правило | Критерий | Фрагмент | Пояснение |")
+            w("| :--- | :--- | :--- | :--- | :--- |")
+            for h in res.lint:
+                w(
+                    f"| {cell(h.location)} | {cell(h.title)} | {h.criterion} | «{cell(short(h.fragment, 80))}» | "
+                    f"{cell(h.message)} |"
+                )
+        else:
+            w("Сигналов нет.")
+    w('<a id="appendix-b"></a>')
     w("")
-    w("## Приложение Б. Замечания, не вошедшие в отчёт")
+    summary = (
+        "<b>Приложение Б. Замечания, не вошедшие в отчёт</b> — "
+        f"отклонено {len(rejected)}, объединено {len(merged)}, без цитаты {len(unverified)}"
+    )
+    with details(out, summary):
+        if not (rejected or merged or unverified):
+            w("Все замечания модели прошли самопроверку.")
+        for title, group in (
+            ("Отклонены при самопроверке", rejected),
+            ("Объединены с другими замечаниями (дубликаты)", merged),
+            ("Не подтверждены цитатой из документа", unverified),
+        ):
+            if not group:
+                continue
+            w(f"**{title}: {len(group)}**")
+            w("")
+            w("| ID | Требования | Критерий | Суть | Причина |")
+            w("| :--- | :--- | :--- | :--- | :--- |")
+            for f in group:
+                reqs = ", ".join(ref(x) for x in f.req_ids) or "набор"
+                w(
+                    f'| <a id="{anchor(f.id)}"></a>{f.id} | {cell(reqs)} | {f.criterion} | {cell(f.title)} | '
+                    f"{cell(f.review_note or '')} |"
+                )
+            w("")
+    w('<a id="appendix-c"></a>')
     w("")
-    dropped = [f for f in res.findings if f.status != "confirmed"]
-    if dropped:
-        w("| ID | Требования | Критерий | Суть | Причина |")
-        w("| :--- | :--- | :--- | :--- | :--- |")
-        for f in dropped:
-            reqs = ", ".join(ref(x) for x in f.req_ids) or "набор"
+    with details(out, f"<b>Приложение В. Журнал обращений к модели</b> — {len(run.calls)}"):
+        w("| № | Этап | Пакет | Время, с | Попыток | Токены (вход / выход) | Кэш | Результат |")
+        w("| ---: | :--- | :--- | ---: | ---: | :--- | :---: | :--- |")
+        for i, c in enumerate(run.calls, 1):
+            tok = f"{fmt_int(c.input_tokens or 0)} / {fmt_int(c.output_tokens or 0)}"
+            result = "успешно" if c.ok else f"ошибка: {short(c.error or '', 80)}"
             w(
-                f'| <a id="{anchor(f.id)}"></a>{f.id} | {cell(reqs)} | {f.criterion} | {cell(f.title)} | '
-                f"{cell(f.review_note or '')} |"
+                f"| {i} | {cell(c.stage)} | {cell(c.label)} | {c.duration_s:.1f} | {c.attempts} | {tok} | "
+                f"{'да' if c.cached else 'нет'} | {cell(result)} |"
             )
-    else:
-        w("Все замечания модели прошли самопроверку.")
-    w("")
-    w("## Приложение В. Журнал обращений к модели")
-    w("")
-    w("| № | Этап | Пакет | Время, с | Попыток | Токены (вход / выход) | Кэш | Результат |")
-    w("| ---: | :--- | :--- | ---: | ---: | :--- | :---: | :--- |")
-    for i, c in enumerate(run.calls, 1):
-        tok = f"{fmt_int(c.input_tokens or 0)} / {fmt_int(c.output_tokens or 0)}"
-        result = "успешно" if c.ok else f"ошибка: {short(c.error or '', 80)}"
-        w(
-            f"| {i} | {cell(c.stage)} | {cell(c.label)} | {c.duration_s:.1f} | {c.attempts} | {tok} | "
-            f"{'да' if c.cached else 'нет'} | {cell(result)} |"
-        )
-    w("")
     w(
         f"*Отчёт сформирован: {fmt_dt(run.finished_at or run.started_at)}. "
         f"Машиночитаемая версия результатов — JSON-файл рядом с отчётом.*"
@@ -645,4 +1061,12 @@ def write_report(res: AnalysisResult, path: Path, json_path: Path | None = None)
         json_path.parent.mkdir(parents=True, exist_ok=True)
         json_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         written.append(json_path)
+    questions_path = path.with_name(f"{path.stem}-questions.md")
+    # Без вопросов файл не создаётся, но оставшийся от прошлого прогона перезаписывается, чтобы не устарел.
+    if res.questions or questions_path.exists():
+        questions_path.write_text(render_questions(res, path.name), encoding="utf-8")
+        log.info("Вопросы владельцу требований: %s", questions_path)
+        # Вызывающий код считает вторым элементом списка JSON: без него вопросы в список не добавляются.
+        if json_path is not None:
+            written.append(questions_path)
     return written

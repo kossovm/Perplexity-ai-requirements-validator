@@ -24,11 +24,12 @@ jobs:
           pip install -e ".[dev]"
       - name: Lint
         run: |
-          ruff check reqvalidator tests
-          ruff format --check reqvalidator tests
+          ruff check main.py reqvalidator tests
+          ruff format --check main.py reqvalidator tests
       - name: Tests
         run: pytest -q
       - name: CLI smoke test (help, version)
         run: |
           python -m reqvalidator --help
           python -m reqvalidator --version
+          python main.py --help

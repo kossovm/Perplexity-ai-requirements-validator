@@ -7,7 +7,7 @@ name = "reqvalidator"
 description = "ИИ-агент статической проверки документа требований по ISO/IEC/IEEE 29148:2018 и IEEE Std 830-1998"
 readme = "README.md"
 requires-python = ">=3.10"
-authors = [{ name = "azekowka" }]
+authors = [{ name = "kossovm" }]
 dynamic = ["version"]
 dependencies = [
     "pdfplumber>=0.11",

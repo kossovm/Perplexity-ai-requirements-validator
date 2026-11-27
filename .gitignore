@@ -62,5 +62,8 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 
+# Отчёты прогонов без --output и пробные запуски
+output/
+
 # Результаты прогонов оценки (eval/judge.py, eval/controls.py)
 eval/runs/

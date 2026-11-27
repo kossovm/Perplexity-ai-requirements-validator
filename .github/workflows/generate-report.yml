@@ -54,10 +54,10 @@ jobs:
         run: |
           args=(--provider "$INPUT_PROVIDER")
           if [ -n "$INPUT_MODEL" ]; then args+=(--model "$INPUT_MODEL"); fi
-          python -m reqvalidator "$INPUT_DOCUMENT" reports/requirements-report.md "${args[@]}"
+          python main.py --input "$INPUT_DOCUMENT" --output output/requirements-report.md "${args[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: requirements-report
-          path: reports/
+          path: output/
           if-no-files-found: warn

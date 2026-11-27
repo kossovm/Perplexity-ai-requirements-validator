@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from reqvalidator.criteria import normalize_criterion, normalize_severity
+from reqvalidator.criteria import normalize_criterion, normalize_severity, recognize_severity
 
 Severity = Literal["critical", "major", "minor"]
 Status = Literal["pass", "warn", "fail", "na"]
@@ -106,6 +106,34 @@ class Verdict(BaseModel):
     incomplete: list[str] = Field(default_factory=list)
 
 
+class QuestionOption(BaseModel):
+    text: str
+    outcome: str = ""  # что изменится в поведении системы или в тесте при этом выборе
+
+
+class Question(BaseModel):
+    """Уточняющий вопрос владельцу требования (агент-уточнитель)."""
+
+    id: str = ""  # В-01
+    priority: Literal["blocker", "high", "normal"] = "normal"
+    addressee: str = (
+        ""  # кому адресован: владелец продукта, аналитик, архитектор интеграции, ИБ, тестирование
+    )
+    question: str
+    context: str = ""  # что говорит документ и чего не хватает
+    quote: str = ""  # дословная цитата из документа
+    location: str = ""  # место цитаты, вычисляет агент
+    options: list[QuestionOption] = Field(default_factory=list)
+    risk: str = ""  # что случится, если начать работу без ответа
+    finding_ids: list[str] = Field(default_factory=list)
+    req_ids: list[str] = Field(default_factory=list)
+
+
+class DroppedQuestion(BaseModel):
+    question: str
+    reason: str = ""
+
+
 class CallInfo(BaseModel):
     stage: str
     label: str = ""
@@ -170,6 +198,8 @@ class AnalysisResult(BaseModel):
     stats: Stats = Field(default_factory=Stats)
     verdict: Verdict | None = None
     set_overview: str = ""
+    questions: list[Question] = Field(default_factory=list)
+    dropped_questions: list[DroppedQuestion] = Field(default_factory=list)
 
     def finding(self, fid: str) -> Finding | None:
         return next((f for f in self.findings if f.id == fid), None)
@@ -354,7 +384,8 @@ class ReviewDecision(_Lenient):
     @field_validator("severity", mode="before")
     @classmethod
     def _sev(cls, v: Any) -> str | None:
-        return normalize_severity(str(v)) if v else None
+        # Нераспознанное значение не меняет серьёзность замечания.
+        return recognize_severity(str(v)) if v else None
 
 
 class ReviewResponse(_Lenient):

@@ -2,7 +2,7 @@
 
 ``python -m reqvalidator <документ> --verify <отчёт.json>`` заново читает исходный документ и
 сверяет с ним сохранённый результат: тот ли это файл, находятся ли цитаты, существуют ли
-требования и замечания, на которые ссылается отчёт, и сходятся ли счётчики сводки. Так проверяющий
+требования и замечания, на которые ссылаются отчёт и уточняющие вопросы, и сходятся ли счётчики сводки. Так проверяющий
 убеждается, что отчёт относится к этому документу и не был изменён вручную после прогона.
 """
 
@@ -79,4 +79,49 @@ def verify(doc: Document, res: AnalysisResult) -> list[str]:
             for fid in p.finding_ids:
                 if fid not in confirmed_ids:
                     problems.append(f"Итог, «{p.title[:50]}»: ссылка на отсутствующее замечание {fid}")
+
+    for qid, n in Counter(q.id for q in res.questions if q.id).items():
+        if n > 1:
+            problems.append(f"{qid}: идентификатор вопроса повторяется ({n} раза)")
+    for i, q in enumerate(res.questions, 1):
+        owner = q.id or f"Вопрос {i}"
+        if q.quote:
+            problem = _question_quote_problem(doc, q.quote, q.location)
+            if problem:
+                problems.append(f"{owner}: {problem}")
+        for fid in q.finding_ids:
+            if fid not in confirmed_ids:
+                problems.append(f"{owner}: ссылка на отсутствующее замечание {fid}")
+        for rid in q.req_ids:
+            if rid not in req_ids:
+                problems.append(f"{owner}: ссылка на несуществующее требование {rid}")
     return problems
+
+
+def _span_of(doc: Document, location: str) -> tuple[int, int] | None:
+    """Диапазон строк по подписи места («строка 12», «с. 2, строки 3–5»), как её строит агент."""
+    for start in range(1, doc.line_count + 1):
+        for end in range(start, min(start + 60, doc.line_count + 1)):
+            if doc.location_label(start, end) == location:
+                return start, end
+    return None
+
+
+def _question_quote_problem(doc: Document, quote: str, location: str) -> str | None:
+    """Цитата вопроса должна быть в документе, причём в указанном месте."""
+    span = _span_of(doc, location) if location else None
+    hit = doc.locate(quote, near=span[0] if span else None)
+    if hit and (not location or doc.location_label(hit.line_start, hit.line_end) == location):
+        return None
+    # Неточную цитату модели агент заменяет текстом самих строк документа.
+    if span and _bare(clean_text(doc.text_of(*span))) == _bare(quote):
+        return None
+    if hit is None:
+        return f"цитата не найдена в документе: «{quote[:80]}»"
+    found = doc.location_label(hit.line_start, hit.line_end)
+    return f"цитата «{quote[:60]}» находится в другом месте ({found}), в отчёте указано «{location}»"
+
+
+def _bare(text: str) -> str:
+    """Нормализованный текст без разделителей таблиц и разметки по краям."""
+    return " ".join(normalize(text).replace("|", " ").split())

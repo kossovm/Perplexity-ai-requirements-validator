@@ -21,7 +21,23 @@ from reqvalidator.llm.base import (
     LLMTruncatedError,
 )
 
-_RETRYABLE_MARKERS = ("rate limit", "rate_limit", "overloaded", "529", "503", "timeout", "temporarily")
+_RETRYABLE_MARKERS = (
+    "rate limit",
+    "rate_limit",
+    "overloaded",
+    "529",
+    "502",
+    "503",
+    "504",
+    "timeout",
+    "timed out",
+    "temporarily",
+    "connection error",
+    "econnreset",
+    "enotfound",
+    "fetch failed",
+    "socket",
+)
 
 
 class ClaudeCLIClient(LLMClient):
@@ -60,6 +76,8 @@ class ClaudeCLIClient(LLMClient):
                 input=prompt,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",  # без этого Windows берёт cp1251 и кириллица/«→» ломают обмен
+                errors="replace",
                 timeout=self.settings.timeout,
                 cwd=self._workdir,
                 check=False,
@@ -71,7 +89,7 @@ class ClaudeCLIClient(LLMClient):
         except subprocess.TimeoutExpired as exc:
             raise LLMRetryableError(f"таймаут Claude Code CLI ({self.settings.timeout:.0f} с)") from exc
 
-        stdout = proc.stdout.strip()
+        stdout = (proc.stdout or "").strip()
         try:
             data = json.loads(stdout) if stdout else {}
         except json.JSONDecodeError:
@@ -79,12 +97,17 @@ class ClaudeCLIClient(LLMClient):
         if proc.returncode != 0 or data.get("is_error") or not data:
             detail = (data.get("result") or proc.stderr or stdout or "").strip()[:500]
             low = detail.lower()
+            # CLI сообщает о переполнении ответа ошибкой, а не stop_reason: тогда запрос нужно делить.
+            if "output token maximum" in low or "max_output_tokens" in low:
+                raise LLMTruncatedError(f"ответ обрезан по лимиту токенов: {detail}")
             if "hit your" in low or "usage limit" in low or "credit balance" in low:
                 raise LLMAbortError(f"исчерпан лимит Claude Code: {detail}")
             if any(m in low for m in _RETRYABLE_MARKERS) or data.get("api_error_status") in (
                 429,
                 500,
+                502,
                 503,
+                504,
                 529,
             ):
                 raise LLMRetryableError(f"Claude Code CLI: {detail}")

@@ -259,7 +259,11 @@ def _similarity(needle: str, window: str) -> float:
     return ratio
 
 
-def file_sha256(path: Path) -> str:
+def file_sha256(path: Path, *, text: bool = False) -> str:
+    """SHA-256 файла. Для текстовых форматов (``text``) переводы строк CRLF приводятся к LF:
+    git на Windows может менять их при клонировании, а документ остаётся тем же."""
+    if text:
+        return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     h = hashlib.sha256()
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 16), b""):

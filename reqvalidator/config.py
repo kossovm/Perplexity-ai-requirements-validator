@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -30,6 +31,7 @@ class ProviderDefaults:
     effort: str | None = None
     base_url: str | None = None
     fallback_models: tuple[str, ...] = ()
+    batch_size: int = 6
 
 
 DEFAULTS: dict[str, ProviderDefaults] = {
@@ -46,6 +48,8 @@ DEFAULTS: dict[str, ProviderDefaults] = {
         # Если основная модель перегружена (503), снята для новых ключей (404) или исчерпала
         # дневную квоту, агент продолжает прогон на следующей модели из списка.
         fallback_models=("gemini-3.5-flash", "gemini-flash-lite-latest"),
+        # Крупные пакеты — меньше запросов: дневная квота бесплатного тарифа мала.
+        batch_size=10,
     ),
     "anthropic": ProviderDefaults(
         model="claude-opus-5-5",
@@ -172,11 +176,28 @@ def load_env_file(env_file: str | Path | None = None) -> Path | None:
     """Загрузить .env (не перетирая уже заданные переменные окружения)."""
     path = Path(env_file) if env_file else Path.cwd() / ".env"
     if path.is_file():
-        load_dotenv(path, override=False)
+        load_dotenv(stream=io.StringIO(_read_env_file(path)), override=False)
         return path
     if env_file:
         raise ConfigError(f"Файл настроек не найден: {path}")
     return None
+
+
+def _read_env_file(path: Path) -> str:
+    """Текст .env в UTF-8 (BOM допускается); понятная ошибка вместо трассировки для других кодировок."""
+    hint = (
+        f"Файл настроек {path} должен быть в кодировке UTF-8. Пересохраните его в редакторе как UTF-8 "
+        "(перенаправление >> в Windows PowerShell пишет UTF-16)."
+    )
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(hint) from exc
+    except OSError as exc:
+        raise ConfigError(f"Не удалось прочитать файл настроек {path}: {exc}") from exc
+    if "\x00" in text:  # UTF-16 без BOM читается как UTF-8, но содержит нулевые байты
+        raise ConfigError(hint)
+    return text
 
 
 def detect_provider() -> str:
@@ -200,9 +221,9 @@ def detect_provider() -> str:
     if _env("OLLAMA_MODEL"):
         return "ollama"
     raise ConfigError(
-        "Не настроен доступ к LLM. Скопируйте .env.example в .env и укажите CLAUDE_API_KEY "
-        "(рекомендуется, https://platform.claude.com/settings/keys) или бесплатный GEMINI_API_KEY "
-        "(https://aistudio.google.com/apikey). Подробности — в README, раздел «Ключ LLM»."
+        "Не настроен доступ к LLM. Скопируйте .env.example в .env и укажите бесплатный GEMINI_API_KEY "
+        "(https://aistudio.google.com/apikey) или другой ключ, например CLAUDE_API_KEY. Без ключа: "
+        "--provider claude-cli (нужен Claude Code с выполненным входом). Подробности — в README."
     )
 
 
@@ -283,7 +304,7 @@ def load_settings(
         max_retries=_int("LLM_MAX_RETRIES", 6),
         min_interval=_float("LLM_MIN_INTERVAL", d.min_interval) or 0.0,
         concurrency=max(1, _int("LLM_CONCURRENCY", d.concurrency)),
-        batch_size=max(1, _int("REQVALIDATOR_BATCH_SIZE", 6)),
+        batch_size=max(1, _int("REQVALIDATOR_BATCH_SIZE", d.batch_size)),
         review=(_env("REQVALIDATOR_REVIEW", "1") or "1") not in ("0", "false", "no", "off"),
         cache_dir=cache_dir,
         effort=effort,

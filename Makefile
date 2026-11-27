@@ -1,4 +1,4 @@
-# Короткие команды для разработки. Основной запуск: python -m reqvalidator <документ> <отчёт>
+# Короткие команды для разработки. Основной запуск: python main.py --input <документ> --output <отчёт>
 PY ?= python
 
 .PHONY: install dev lint test run
@@ -10,11 +10,11 @@ dev:
 	$(PY) -m pip install -e ".[dev]"
 
 lint:
-	ruff check reqvalidator tests
-	ruff format --check reqvalidator tests
+	ruff check main.py reqvalidator tests
+	ruff format --check main.py reqvalidator tests
 
 test:
 	$(PY) -m pytest -q
 
 run:
-	$(PY) -m reqvalidator docs/requirements.md reports/requirements-report.md
+	$(PY) main.py --input docs/requirements.md --output output/requirements-report.md

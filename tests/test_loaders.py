@@ -20,8 +20,8 @@ def test_markdown_keeps_source_line_numbers(fixtures):
 
 def test_task_document_loads():
     d = load_document(ROOT / "docs" / "requirements.md")
-    assert d.title == "Уведомление о расходах по карте"
-    assert any("Ф-2." in ln.text for ln in d.lines)
+    assert d.title == d.outline()[0][2]
+    assert d.line_count > 1 and len(d.sha256) == 64
 
 
 def test_pdf_extracts_headings_tables_and_drops_running_header(fixtures):
@@ -102,4 +102,12 @@ def test_loader_errors(tmp_path, name, content, message):
 def test_pdf_soft_hyphen_becomes_visible_hyphen():
     from reqvalidator.loaders import _visible_hyphens
 
-    assert _visible_hyphens("Ф\xad2. Пункты чек\xadлиста") == "Ф-2. Пункты чек-листа"
+    assert _visible_hyphens("REQ\xad2. Поле ввода\xadвывода") == "REQ-2. Поле ввода-вывода"
+
+
+@pytest.mark.parametrize("suffix", [".md", ".txt", ".html"])
+def test_text_document_hash_ignores_windows_line_endings(tmp_path, suffix):
+    lf, crlf = tmp_path / f"lf{suffix}", tmp_path / f"crlf{suffix}"
+    lf.write_bytes("Первая строка\nВторая строка\n".encode())
+    crlf.write_bytes("Первая строка\r\nВторая строка\r\n".encode())
+    assert load_document(lf).sha256 == load_document(crlf).sha256

@@ -67,7 +67,8 @@ def test_statuses_stats_and_verdict(fixtures):
     assert st.requirements == 6 and st.findings_total == len(
         [f for f in res.findings if f.status == "confirmed"]
     )
-    assert st.coverage_ratio == pytest.approx(1 / 3, abs=0.01)
+    # Из пяти проверяемых требований модель оценила три; остальные не считаются покрытыми.
+    assert st.coverage_ratio == pytest.approx(1 / 5, abs=0.01)
     assert res.verdict.development == "not_ready"
     # Несуществующий ID из ответа модели отфильтрован.
     assert all(i.startswith("Д-") and i != "Д-999" for p in res.verdict.priorities for i in p.finding_ids)
@@ -135,7 +136,7 @@ def test_readiness_rules():
 
 def test_clean_text_strips_markdown():
     assert clean_text("| **REST type** | `GET` |") == "REST type | GET"
-    assert clean_text("* **Ф-1.** Текст") == "Ф-1. Текст"
+    assert clean_text("* **ФТ-7.** Текст") == "ФТ-7. Текст"
     assert clean_text("### Заголовок") == "Заголовок"
 
 
@@ -185,6 +186,12 @@ def test_account_level_error_aborts_the_whole_run(fixtures):
     client = _FailingStage({"check"}, LLMAbortError("на счёте провайдера недостаточно средств (HTTP 402)"))
     with pytest.raises(LLMAbortError, match="недостаточно средств"):
         _run(fixtures, client)
+
+
+def test_limit_reached_at_the_verdict_keeps_the_finished_analysis(fixtures):
+    res, _ = _run(fixtures, _FailingStage({"verdict"}, LLMAbortError("исчерпан лимит")))
+    assert res.findings and res.verdict.priorities
+    assert any("без модели" in w for w in res.run.warnings)
 
 
 def test_mostly_failed_checks_do_not_produce_a_false_all_clear(fixtures):
@@ -245,12 +252,14 @@ def test_segmentation_guards_against_weak_model_output(fixtures):
     excluded = pipe._excluded(doc, [SegExcluded(line_start=34, line_end=36, reason="x")] * 5)
     assert len(excluded) == 1
 
-    assert _literal_doc_id("Ф-1", "Ф-1. Текст", "ф-1. текст")
+    assert _literal_doc_id("ФТ-7", "ФТ-7. Текст", "фт-7. текст")
     assert _literal_doc_id("Логика работы метода, п. 4", "4. Заменить настройку", "...")
     assert _literal_doc_id("Статус 401", "**401.** Ответ в случае", "...")
     assert not _literal_doc_id("Статус 401", "4010 строк", "...")
     assert not _literal_doc_id("REQ-4", "Критерии приемки", "req-1 req-2")
-    assert _literal_doc_id("Статус 404", "Для чужой карты возвращается 404", "...", "Для чужой\n**404**\n{}")
+    assert _literal_doc_id(
+        "Статус 409", "Повторная заявка отклоняется", "...", "Повторная заявка\n**409**\n{}"
+    )
 
 
 def test_over_excluded_requirements_are_reconsidered(fixtures):
@@ -308,17 +317,224 @@ def test_nested_exclusions_are_collapsed(fixtures):
     assert [(e.line_start, e.line_end, e.reason) for e in out] == [(15, 21, "API")]
 
 
-def test_status_label_above_code_block_counts_as_document_id(tmp_path):
+def test_http_status_heading_is_not_a_document_id(tmp_path):
     from reqvalidator.models import SegItem
 
     path = tmp_path / "api.md"
     path.write_text(
-        '# API\n\n## Статусы\n\n**404**\n```json\n{"message":"Карта не найдена"}\n```\n', encoding="utf-8"
+        '# API\n\n## Статусы\n\n**404**\n```json\n{"message":"Заявка не найдена"}\n```\n', encoding="utf-8"
     )
     doc = load_document(path)
     pipe = Pipeline(LLMSession(FakeClient(), sleep=lambda s: None), FakeClient().settings)
     pipe.warnings = []
     (req,) = pipe._materialize(
-        doc, [SegItem(doc_id="Статус 404", line_start=7, quote='{"message":"Карта не найдена"}')]
+        doc, [SegItem(doc_id="Статус 404", line_start=7, quote='{"message":"Заявка не найдена"}')]
     )
-    assert req.doc_id == "Статус 404" and not pipe.warnings
+    assert (req.doc_id, req.locator) == (None, "Статус 404") and not pipe.warnings
+
+
+# ---------------------------------------------------------------------------- агенты после заключения
+def test_later_agents_see_the_verdict_and_their_calls_are_in_the_run_passport(fixtures, monkeypatch):
+    from reqvalidator import pipeline
+    from reqvalidator.models import ReviewResponse
+
+    def fake_clarify(doc, result, session):
+        assert result.verdict is not None
+        session.ask_json("clarify", "s", "вопросы", ReviewResponse)
+        return ["предупреждение уточнителя"]
+
+    def fake_align(doc, result, session):
+        session.ask_json("rewrite-align", "s", "формулировки", ReviewResponse)
+        result.checks[0].rewrite = "См. L07 и L08–L12, порядок из строки L18."
+        return []
+
+    monkeypatch.setattr(pipeline, "clarify", fake_clarify)
+    monkeypatch.setattr(pipeline, "align_rewrites", fake_align)
+    res, client = _run(fixtures)
+    assert [c.stage for c in res.run.calls][-2:] == ["clarify", "rewrite-align"]
+    assert res.run.llm_calls == len(client.calls)
+    assert res.run.input_tokens == 100 * len(client.calls)
+    assert "предупреждение уточнителя" in res.run.warnings
+    assert res.checks[0].rewrite == "См. строка 7 и строки 8–12, порядок из строки 18."
+
+
+@pytest.mark.parametrize("exc", [LLMAbortError("исчерпан лимит"), LLMFatalError("сбой"), KeyError("x")])
+def test_failure_of_a_later_agent_keeps_the_report(fixtures, monkeypatch, exc):
+    from reqvalidator import pipeline
+
+    def broken(doc, result, session):
+        raise exc
+
+    monkeypatch.setattr(pipeline, "clarify", broken)
+    monkeypatch.setattr(pipeline, "align_rewrites", broken)
+    res, _ = _run(fixtures)
+    assert res.verdict.summary and res.findings
+    assert sum("не завершил работу" in w for w in res.run.warnings) == 2
+
+
+# ---------------------------------------------------------------------------- честность итога
+@pytest.mark.parametrize("reply", [{}, {"assessments": [], "findings": []}])
+def test_empty_set_reply_is_not_an_all_clear(fixtures, reply):
+    class EmptySet(FakeClient):
+        def _set(self, prompt, stage):
+            return reply if stage == "set-structure" else super()._set(prompt, stage)
+
+    res, _ = _run(fixtures, EmptySet())
+    assert any("пустой ответ" in w for w in res.run.warnings)
+    assert any("structure" in x for x in res.verdict.incomplete)
+
+
+def test_unrated_requirements_stay_in_the_coverage_matrix(fixtures):
+    res, _ = _run(fixtures)
+    rows = {c.req_id: c for c in res.coverage}
+    assert rows["ТР-04"].covered_by == [] and "не оценено" in rows["ТР-04"].note
+
+
+def test_unchecked_requirements_are_not_counted_as_clean(fixtures):
+    class Hollow(FakeClient):
+        def _check(self, prompt, stage):
+            data = super()._check(prompt, stage)
+            for item in data["results"]:
+                if item["req_id"] == "ТР-02":
+                    item.update(checklist={}, findings=[])
+            return data
+
+    res, _ = _run(fixtures, Hollow())
+    check = next(c for c in res.checks if c.req_id == "ТР-02")
+    assert set(check.statuses.values()) == {"na"}
+    assert res.stats.with_findings + res.stats.without_findings == res.stats.requirements - 1
+    assert res.verdict.incomplete
+
+
+def _review_case(decisions, severities=("minor", "critical", "major")):
+    from reqvalidator.models import Finding, ReviewDecision
+    from reqvalidator.pipeline import _apply_review
+
+    temp = {
+        f"F{i:03d}": Finding(scope="set", criterion="Н1", severity=s, title="t", description="d")
+        for i, s in enumerate(severities, 1)
+    }
+    _apply_review(temp, {d["id"]: ReviewDecision(**d) for d in decisions})
+    return temp
+
+
+def test_merge_chain_resolves_to_root_and_keeps_maximum_severity():
+    temp = _review_case(
+        [
+            {"id": "F001", "decision": "merge", "merge_into": "F2"},
+            {"id": "F002", "decision": "merge", "merge_into": "F003"},
+        ]
+    )
+    assert [f.status for f in temp.values()] == ["rejected", "rejected", "confirmed"]
+    assert temp["F001"].merged_into == temp["F002"].merged_into == "F003"
+    assert temp["F003"].severity == "critical"
+
+
+def test_merge_cycle_deletes_nothing():
+    temp = _review_case(
+        [
+            {"id": "F001", "decision": "merge", "merge_into": "F002"},
+            {"id": "F002", "decision": "merge", "merge_into": "F001"},
+            {"id": "F003", "decision": "merge", "merge_into": "F001"},
+        ]
+    )
+    assert all(f.status == "confirmed" for f in temp.values())
+
+
+def test_unrecognised_review_severity_changes_nothing():
+    temp = _review_case([{"id": "F002", "decision": "keep", "severity": "без изменений"}])
+    assert temp["F002"].severity == "critical"
+    assert temp["F002"].review_note is None
+
+
+def test_truncated_review_is_recorded_as_incomplete(fixtures):
+    from reqvalidator.llm import LLMTruncatedError
+
+    res, _ = _run(fixtures, _FailingStage({"review"}, LLMTruncatedError("обрезано")))
+    assert any("самопроверка" in x for x in res.verdict.incomplete)
+
+
+def test_empty_review_reply_is_recorded_as_incomplete(fixtures):
+    class SilentReview(FakeClient):
+        def _review(self, prompt, stage):
+            return {"decisions": []}
+
+    res, _ = _run(fixtures, SilentReview())
+    assert any("самопроверка" in x for x in res.verdict.incomplete)
+
+
+def test_every_internal_review_id_is_replaced(fixtures):
+    class Chatty(FakeClient):
+        def _review(self, prompt, stage):
+            data = super()._review(prompt, stage)
+            data["decisions"][-2]["reason"] = "см. F001, F002 и снова F001 (строка L07)"
+            return data
+
+    res, _ = _run(fixtures, Chatty())
+    note = next(f.review_note for f in res.findings if "снова" in (f.review_note or ""))
+    assert "F0" not in note and note.count("Д-") + note.count("О-") == 3
+    assert "строка 7" in note
+
+
+def test_finding_without_any_found_quote_is_not_confirmed(fixtures):
+    class Invented(FakeClient):
+        def _check(self, prompt, stage):
+            data = super()._check(prompt, stage)
+            data["results"][0]["findings"].append(
+                {"criterion": "И4", "title": "Выдумка", "quote": "квантовый синхронизатор галактик"}
+            )
+            return data
+
+        def _set(self, prompt, stage):
+            data = super()._set(prompt, stage)
+            if stage == "set-consistency":
+                data["findings"][1]["req_ids"] = ["ТР-01"]
+            return data
+
+    res, _ = _run(fixtures, Invented())
+    invented = [f for f in res.findings if f.title in ("Выдумка", "Выдуманная цитата")]
+    assert len(invented) >= 2 and all(f.status == "unverified" for f in invented)
+
+
+@pytest.mark.parametrize("failure", ["invalid", "unavailable"])
+def test_batch_is_split_only_for_unusable_answers(fixtures, failure):
+    from reqvalidator.llm.base import LLMResponse, LLMRetryableError
+
+    class BadBatch(FakeClient):
+        def complete(self, system, prompt, *, json_mode=True, stage=""):
+            if stage == "check" and "из пакета (ТР-01, ТР-02)" in prompt:
+                if failure == "unavailable":
+                    raise LLMRetryableError("перегрузка", retry_after=0)
+                return LLMResponse(text="не JSON", model="fake-model")
+            return super().complete(system, prompt, json_mode=json_mode, stage=stage)
+
+    res, client = _run(fixtures, BadBatch(), concurrency=1)
+    singles = [p for s, p in client.calls if s == "check" and "из пакета (ТР-01)" in p]
+    assert len(singles) == (1 if failure == "invalid" else 0)
+    assert bool(res.verdict.incomplete) is (failure == "unavailable")
+
+
+def test_line_references_in_model_prose(fixtures):
+    from reqvalidator.pipeline import _line_refs
+
+    doc = load_document(fixtures / "sample_requirements.md")
+    assert _line_refs("См. L07.", doc) == "См. строка 7."
+    assert _line_refs("Указано в L18 и на L19", doc) == "Указано в строке 18 и на строке 19"
+    assert _line_refs("строки L07–L08", doc) == "строки 7–8"
+    assert _line_refs("кэш L2 и код L999", doc) == "кэш L2 и код L999"
+
+
+def test_http_status_labels():
+    from reqvalidator.pipeline import _is_http_status_label
+
+    for label in (
+        "Статус 401",
+        "Код ответа 200",
+        "HTTP 500",
+        "201 Created",
+        "400. Unsuccessful — Bad request",
+    ):
+        assert _is_http_status_label(label), label
+    assert _is_http_status_label("404", "api")
+    for label in ("REQ-404", "404", "401. Алгоритм", "Алгоритм обработки, п. 4"):
+        assert not _is_http_status_label(label, "functional"), label

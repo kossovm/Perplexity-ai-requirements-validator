@@ -43,6 +43,10 @@ class FakeClient(LLMClient):
             "check": self._check,
             "review": self._review,
             "verdict": self._verdict,
+            "clarify": self._no_questions,
+            "clarify-gaps": self._no_questions,
+            "clarify-review": self._no_decisions,
+            "rewrite-align": self._no_rewrites,
         }.get(stage)
         if handler is None and stage.startswith("set-"):
             handler = self._set
@@ -52,6 +56,16 @@ class FakeClient(LLMClient):
         )
 
     # ------------------------------------------------------------------ этапы
+    # Агенты после заключения: пустой список — допустимый ответ.
+    def _no_questions(self, prompt: str, stage: str) -> dict:
+        return {"questions": []}
+
+    def _no_decisions(self, prompt: str, stage: str) -> dict:
+        return {"decisions": []}
+
+    def _no_rewrites(self, prompt: str, stage: str) -> dict:
+        return {"rewrites": []}
+
     def _segment(self, prompt: str, stage: str) -> dict:
         return {
             "document_title": "Сервис бронирования переговорных",
