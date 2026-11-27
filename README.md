@@ -10,6 +10,7 @@
 python main.py --input docs/requirements.md --output report.md
 ```
 
+**[▶ Видео-демонстрация](https://youtu.be/6e7VcJGrqpc)** ·
 [Отчёт агента](reports/requirements-report.md) ·
 [Вопросы владельцу](reports/requirements-report-questions.md) ·
 [Быстрый старт](#быстрый-старт) ·
